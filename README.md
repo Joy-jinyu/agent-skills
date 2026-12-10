@@ -27,7 +27,7 @@ Then ask the agent to use it, for example `/slack-autopilot start` in Claude Cod
 
 ## Local rules
 
-A skill can read an optional `local.md` next to its `SKILL.md` for settings that belong to you or your workplace: your name and form of address, reply language, signature, the repositories and API definitions to check, the issue tracker, CI commands, and branch naming. `local.md` is listed in `.gitignore` and never committed. Start from the skill's `local.example.md`.
+A skill can read an optional `local.md` for settings that belong to you or your workplace: your name and form of address, reply language, signature, the repositories and API definitions to check, the issue tracker, CI commands, and branch naming. Keep it outside the skill directory, because `npx skills update` replaces that directory: slack-autopilot reads `~/.slack-autopilot/local.md` (or `$SLACK_AUTOPILOT_HOME/local.md`). It is never committed. Start from the skill's `local.example.md`.
 
 ## slack-autopilot
 

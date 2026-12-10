@@ -10,7 +10,7 @@ Argument `$ARGUMENTS`: `start` (default) / `stop` / `status`.
 
 Requirements: `slackctl` with imported credentials, `jq`, and Go (the draft console builds itself on first run). `tmux` is optional and enables the preview panel, desktop reminders, forwarding, and development windows. `<skill dir>` below means the directory that holds this `SKILL.md`; resolve every script path against it.
 
-**Local rules.** If `<skill dir>/local.md` exists, read it before anything else. It holds the user's own settings (name and form of address, reply language, signature, repositories and API definitions to check, issue tracker, CI commands, stand-up format, branch naming) and overrides the defaults in this file and in `review-console.md`. `local.md` is never committed.
+**Local rules.** If `local.md` exists in the data directory (`$SLACK_AUTOPILOT_HOME`, default `~/.slack-autopilot`, the same place as `autopilot.db`), read it before anything else. It lives there, not in the skill directory, because `npx skills update` replaces the skill directory and would delete it. It holds the user's own settings (name and form of address, reply language, signature, repositories and API definitions to check, issue tracker, CI commands, stand-up format, branch naming) and overrides the defaults in this file and in `review-console.md`. `local.md` is never committed; start from `<skill dir>/local.example.md`.
 
 **The session that invokes this skill does the monitoring and the draft review itself, with its current model.** Pick the listening method from the tools this session actually has. Do not start another Claude, Codex, or other model session to take over listening or the review console.
 

@@ -1,6 +1,6 @@
 # Local rules for slack-autopilot
 
-Copy this file to `local.md` in the same directory and fill it in. `local.md` is ignored by Git. Anything set here overrides `SKILL.md` and `review-console.md`; leave out what you do not need.
+Copy this file to `~/.slack-autopilot/local.md` (or `$SLACK_AUTOPILOT_HOME/local.md`) and fill it in. It lives outside the skill directory so that updating the skill (`npx skills update`) does not delete it. Anything set here overrides `SKILL.md` and `review-console.md`; leave out what you do not need.
 
 ## About me
 
