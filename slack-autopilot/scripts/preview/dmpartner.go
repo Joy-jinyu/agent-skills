@@ -64,18 +64,6 @@ func listChannelNames() (map[string]string, error) {
 	return names, nil
 }
 
-// lookupChannelName returns a channel's name; a failed listing or an ID not in it returns "" and an error.
-func lookupChannelName(id string) (string, error) {
-	names, err := listChannelNames()
-	if err != nil {
-		return "", err
-	}
-	if name := names[id]; name != "" {
-		return name, nil
-	}
-	return "", fmt.Errorf("%s is not among the %d channels slackctl lists", id, len(names))
-}
-
 // namedChannel reports whether a channel ID can have a name: C… and G… channels do, 1:1 DMs (D…) do not.
 func namedChannel(id string) bool {
 	return strings.HasPrefix(id, "C") || strings.HasPrefix(id, "G")

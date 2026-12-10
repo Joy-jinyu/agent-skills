@@ -126,18 +126,56 @@ func boxDot(kind boxKind, selected bool) string {
 	}
 }
 
-func draftSubline(d Draft) string {
-	var parts []string
-	if d.Topic != "" {
-		parts = append(parts, d.Topic)
+// minChannelNameWidth is the fewest columns a cut channel name keeps ("#a…"); below that the row end gives way.
+const minChannelNameWidth = 4
+
+// draftSubline is a row's second line, "topic · #name · Thread · 16:32", fitted to width: when it is tight the kind
+// word goes first, then the channel name is cut with "…", so the time stays. Without a name it reads
+// "topic · Thread · 16:32".
+func draftSubline(d Draft, width int) string {
+	topic, title, kind, ts := d.Topic, d.channelTitle(), conversationKind(d), shortTime(d)
+	full := joinMeta(topic, title, kind, ts)
+	if title == "" || ansi.StringWidth(full) <= width {
+		return full
 	}
-	if kind := conversationKind(d); kind != "" {
-		parts = append(parts, kind)
+	if line := joinMeta(topic, title, ts); ansi.StringWidth(line) <= width {
+		return line
 	}
-	if ts := shortTime(d); ts != "" {
-		parts = append(parts, ts)
+	room := width - ansi.StringWidth(joinMeta(topic, "#", ts)) + 1
+	return joinMeta(topic, ansi.Truncate(title, max(minChannelNameWidth, room), "…"), ts)
+}
+
+// bodyTarget is the right side of the body header: "#name · Thread" (or "· Channel") once the name is known, else
+// the channel ID as before. A long name is cut with "…" to fit width, the room beside the header's left part.
+func bodyTarget(d Draft, width int) string {
+	title := d.channelTitle()
+	if title == "" {
+		if d.Meta.ThreadTS != "" {
+			return d.Meta.Channel + " · " + T("body.thread")
+		}
+		return d.Meta.Channel
 	}
-	return strings.Join(parts, " · ")
+	rest := " · " + conversationKind(d)
+	return ansi.Truncate(title, max(minChannelNameWidth, width-ansi.StringWidth(rest)), "…") + rest
+}
+
+// joinMeta joins the non-empty parts with " · ".
+func joinMeta(parts ...string) string {
+	var kept []string
+	for _, p := range parts {
+		if p != "" {
+			kept = append(kept, p)
+		}
+	}
+	return strings.Join(kept, " · ")
+}
+
+// channelTitle is "#name" for a C… or G… channel whose name is cached; empty otherwise (1:1 DMs have no name).
+func (d Draft) channelTitle() string {
+	if d.channelName == "" || !namedChannel(d.Meta.Channel) {
+		return ""
+	}
+	return "#" + d.channelName
 }
 
 // conversationKind is DM / Thread / Channel; shared by the list subtitle and conversation grouping.

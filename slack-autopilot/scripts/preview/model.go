@@ -83,7 +83,7 @@ type model struct {
 	dmLookup    string // draft ID whose DM partner lookup is in flight
 	langErr     string // last language load error, shown once
 
-	// namesBackfilled: the once-per-session lookup of unnamed channel rules has started.
+	// namesBackfilled: the once-per-session lookup of unnamed channels has started.
 	namesBackfilled bool
 
 	watchCh <-chan struct{}
@@ -975,11 +975,8 @@ func (m model) View() string {
 		leftSec := styleBodySection.Render(T("body.reply")) + " " + styleBodyMetaLabel.Render(fmt.Sprintf("%d/%d%s%s", m.items[m.selectedIdx].Ordinal, len(m.all), scrollHint, m.autosendBodyNote(d)))
 		rightTarget := ""
 		if d.Meta.Channel != "" {
-			chKind := d.Meta.Channel
-			if d.Meta.ThreadTS != "" {
-				chKind += " · " + T("body.thread")
-			}
-			rightTarget = styleBodyMetaValue.Render(chKind)
+			room := innerWidth(m.width) - lipgloss.Width(leftSec) - 2
+			rightTarget = styleBodyMetaValue.Render(bodyTarget(d, room))
 		}
 		lines = append(lines, renderHeaderRow(leftSec, rightTarget, m.width))
 		lines = append(lines, m.viewport.View())

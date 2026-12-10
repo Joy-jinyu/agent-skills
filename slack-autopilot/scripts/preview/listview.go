@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 type groupMode int
@@ -52,7 +54,7 @@ func draftMatches(d Draft, query string) bool {
 	if q == "" {
 		return true
 	}
-	for _, field := range []string{d.Meta.To, d.Topic, d.Body, d.Context, d.Evidence, d.Meta.Channel, d.ID} {
+	for _, field := range []string{d.Meta.To, d.Topic, d.Body, d.Context, d.Evidence, d.Meta.Channel, d.channelTitle(), d.ID} {
 		if strings.Contains(strings.ToLower(field), q) {
 			return true
 		}
@@ -84,7 +86,7 @@ func groupKey(d Draft, mode groupMode, now time.Time) string {
 	case groupKind:
 		return fallback(conversationKind(d), T("group.unknownKind"))
 	case groupChannel:
-		return fallback(d.Meta.Channel, T("group.noChannel"))
+		return fallback(fallback(d.channelTitle(), d.Meta.Channel), T("group.noChannel"))
 	}
 	return ""
 }
@@ -140,7 +142,9 @@ func listLines(items []viewItem, selected int, mode groupMode, kind boxKind, two
 	prevGroup := ""
 	for i, it := range items {
 		if mode != groupNone && (i == 0 || it.Group != prevGroup) {
-			header := fmt.Sprintf("%s · %d", it.Group, sizes[it.Group])
+			// A long group name is cut so the count stays.
+			count := fmt.Sprintf(" · %d", sizes[it.Group])
+			header := ansi.Truncate(it.Group, max(1, innerWidth(width)-ansi.StringWidth(count)), "…") + count
 			lines = append(lines, padLeftLine(styleGroupHeader.Render(header), width))
 		}
 		prevGroup = it.Group
@@ -165,7 +169,8 @@ func renderListRow(it viewItem, selected bool, kind boxKind, twoLines bool, widt
 	}
 	if twoLines {
 		title := fmt.Sprintf("%d  %s%s", it.Ordinal, d.Meta.To, badge)
-		sub := "    " + draftSubline(d)
+		const indent = "    "
+		sub := indent + draftSubline(d, innerWidth(width)-len(indent))
 		if selected {
 			return []string{
 				fillRow(styleRowSelBar.Render(fmt.Sprintf("› %s %s", dot, title)), width, colorSelBg),

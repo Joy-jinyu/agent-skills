@@ -68,6 +68,8 @@ type Draft struct {
 	// SendingStuck is computed when the row is read, for JSON consumers such as review-nag.sh.
 	SendingStuck bool   `json:"sending_stuck,omitempty"`
 	claimToken   string // owner of the current claim; never shown
+	// channelName is Meta.Channel's name from channel_names, without "#"; empty until looked up. Not in JSON.
+	channelName string
 }
 
 type boxCounts struct {
@@ -453,7 +455,8 @@ func (s *Store) GetDraft(id string) (Draft, error) {
 const draftColumns = `id, seq, topic, recipient, channel, thread_ts, source,
 	context, evidence, body, status, sent_ts, sent_at,
 	created_at, updated_at, legacy_file,
-	recipient_user, auto_send_at, auto_send_cancelled, claimed_at, claim_token`
+	recipient_user, auto_send_at, auto_send_cancelled, claimed_at, claim_token,
+	COALESCE((SELECT name FROM channel_names WHERE channel_names.id = drafts.channel), '')`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -466,6 +469,7 @@ func scanDraft(r rowScanner) (Draft, error) {
 		&d.Context, &d.Evidence, &d.Body, &d.Status, &d.SentTS, &d.SentAt,
 		&d.Meta.Created, &d.UpdatedAt, &d.LegacyFile,
 		&d.Meta.RecipientUser, &d.AutoSendAt, &d.AutoSendCancelled, &d.ClaimedAt, &d.claimToken,
+		&d.channelName,
 	)
 	d.SendingStuck = sendingStuck(d, time.Now())
 	d.Meta.ID = d.ID

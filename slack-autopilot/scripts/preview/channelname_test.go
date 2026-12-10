@@ -123,7 +123,7 @@ INSERT INTO autosend_rules (kind, target, label) VALUES ('channel', 'C0000000001
 			if r.ChannelName != "" {
 				t.Fatalf("migrated rule should start without a name, got %q", r.ChannelName)
 			}
-			if err := store.SetAutosendChannelNames(map[string]string{channelID: "release-train"}); err != nil {
+			if err := store.SetChannelNames(map[string]string{channelID: "release-train"}); err != nil {
 				t.Fatal(err)
 			}
 		case 1:
@@ -261,7 +261,7 @@ func TestStatusJSONHasChannelName(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := store.SetAutosendChannelNames(map[string]string{channelID: "release-train"}); err != nil {
+	if err := store.SetChannelNames(map[string]string{channelID: "release-train"}); err != nil {
 		t.Fatal(err)
 	}
 	addDraft(t, store, "Carol", "", channelID)

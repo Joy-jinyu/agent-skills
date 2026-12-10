@@ -83,7 +83,8 @@ type AutosendRule struct {
 	Target    string `json:"target"`
 	Label     string `json:"label,omitempty"`
 	CreatedAt string `json:"created_at,omitempty"`
-	// ChannelName is the Slack name of a channel rule's channel, without "#"; empty until looked up.
+	// ChannelName is the Slack name of a channel rule's channel, without "#", read from channel_names; empty until
+	// looked up.
 	ChannelName string `json:"channel_name"`
 }
 
@@ -233,6 +234,38 @@ CREATE TABLE IF NOT EXISTS autosend_rules (
 			return fmt.Errorf("add %s.%s: %w", col.table, col.name, err)
 		}
 	}
+	return ensureChannelNamesSchema(db)
+}
+
+// ensureChannelNamesSchema creates channel_names, the one place channel names are stored, and copies in the names
+// older versions kept on autosend_rules.channel_name. That column is no longer written. The copy is guarded by a
+// read, so an open only takes the write lock when there is something left to copy (usually just the first time).
+func ensureChannelNamesSchema(db *sql.DB) error {
+	if _, err := db.Exec(`
+CREATE TABLE IF NOT EXISTS channel_names (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+)`); err != nil {
+		return fmt.Errorf("create channel_names: %w", err)
+	}
+	var pending int
+	if err := db.QueryRow(`
+		SELECT COUNT(*) FROM autosend_rules r
+		WHERE r.kind = 'channel' AND r.channel_name <> ''
+		  AND NOT EXISTS (SELECT 1 FROM channel_names c WHERE c.id = r.target)
+	`).Scan(&pending); err != nil {
+		return fmt.Errorf("check rule channel names: %w", err)
+	}
+	if pending == 0 {
+		return nil
+	}
+	if _, err := db.Exec(`
+		INSERT OR IGNORE INTO channel_names(id, name, updated_at)
+		SELECT target, channel_name, ? FROM autosend_rules WHERE kind = 'channel' AND channel_name <> ''
+	`, nowTimestamp()); err != nil {
+		return fmt.Errorf("copy rule channel names: %w", err)
+	}
 	return nil
 }
 
@@ -285,7 +318,11 @@ func loadAutosendConfig(q dbtx) (autosendConfig, error) {
 		}
 		cfg.delay = n
 	}
-	rows, err := q.Query(`SELECT kind, target, label, created_at, channel_name FROM autosend_rules ORDER BY created_at, kind, target`)
+	rows, err := q.Query(`
+		SELECT r.kind, r.target, r.label, r.created_at, COALESCE(n.name, '')
+		FROM autosend_rules r LEFT JOIN channel_names n ON r.kind = 'channel' AND n.id = r.target
+		ORDER BY r.created_at, r.kind, r.target
+	`)
 	if err != nil {
 		return cfg, err
 	}
@@ -418,16 +455,49 @@ func (s *Store) AddAutosendRule(kind, target, label string) (countdownChanges, e
 	})
 }
 
-// SetAutosendChannelNames saves looked-up names (channel ID → name) on the channel rules with those IDs.
-func (s *Store) SetAutosendChannelNames(names map[string]string) error {
+// SetChannelNames saves looked-up names (channel ID → name) in the cache that rules and drafts read; a renamed
+// channel gets its new name.
+func (s *Store) SetChannelNames(names map[string]string) error {
+	now := nowTimestamp()
 	return s.immediateTx(func(tx dbtx) error {
 		for id, name := range names {
-			if _, err := tx.Exec(`UPDATE autosend_rules SET channel_name = ? WHERE kind = 'channel' AND target = ?`, name, id); err != nil {
+			if _, err := tx.Exec(`
+				INSERT INTO channel_names(id, name, updated_at) VALUES(?, ?, ?)
+				ON CONFLICT(id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at
+				WHERE channel_names.name <> excluded.name
+			`, id, name, now); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// channelNamesMaxAge is how old a cached name may get before the console lists channels again (picks up renames).
+const channelNamesMaxAge = 24 * time.Hour
+
+// NeedsChannelNames reports a channel used by a draft (any status) or a channel rule that could have a name but has
+// none in the cache, or whose cached name is older than channelNamesMaxAge.
+func (s *Store) NeedsChannelNames(now time.Time) (bool, error) {
+	rows, err := s.db.Query(`
+		SELECT channel FROM drafts WHERE channel <> ''
+		UNION SELECT target FROM autosend_rules WHERE kind = 'channel'
+		EXCEPT SELECT id FROM channel_names WHERE updated_at >= ?
+	`, now.Add(-channelNamesMaxAge).Format(timestampLayout))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return false, err
+		}
+		if namedChannel(id) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func (s *Store) RemoveAutosendRule(kind, target string) (countdownChanges, error) {
@@ -669,15 +739,21 @@ func runAutosendCLI(root string, args []string) int {
 	return printAutosendStatus(store, *jsonFlag)
 }
 
-// storeChannelName looks up a channel rule's name and saves it. A failed lookup keeps the rule and only prints a
-// note; a failed save is an error.
+// storeChannelName lists the channels and caches every name, then notes when target's name is still unknown. A
+// failed lookup keeps the rule and only prints a note; a failed save is an error.
 func storeChannelName(store *Store, target string) error {
-	name, err := lookupChannelName(target)
+	names, err := listChannelNames()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, T("cli.channelNameUnknown", err))
 		return nil
 	}
-	return store.SetAutosendChannelNames(map[string]string{target: name})
+	if err := store.SetChannelNames(names); err != nil {
+		return err
+	}
+	if names[target] == "" {
+		fmt.Fprintln(os.Stderr, T("cli.channelNameUnknown", fmt.Errorf("%s is not among the %d channels slackctl lists", target, len(names))))
+	}
+	return nil
 }
 
 // mustDelay reads the delay for messages; a read error falls back to the default (status prints the real error).

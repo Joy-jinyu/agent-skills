@@ -71,43 +71,45 @@ func (m *model) toggleChannelRule(d Draft) tea.Cmd {
 		return nil
 	}
 	return func() tea.Msg {
-		name, err := lookupChannelName(ch)
-		return channelNamesMsg{names: map[string]string{ch: name}, err: err, target: ch, shown: shown}
+		names, err := listChannelNames()
+		return channelNamesMsg{names: names, err: err, target: ch, shown: shown}
 	}
 }
 
-// channelNamesMsg carries looked-up channel names. target is set for the lookup A started (shown is how its flash
-// named the channel); it is empty for the backfill.
+// channelNamesMsg carries every channel name one listing returned. target is set for the lookup A started (shown is
+// how its flash named the channel); it is empty for the backfill.
 type channelNamesMsg struct {
 	names         map[string]string
 	err           error
 	target, shown string
 }
 
-// backfillNamesMsg asks for the once-per-session lookup of channel rules that have no name yet.
+// backfillNamesMsg asks for the once-per-session lookup of channels that have no name yet.
 type backfillNamesMsg struct{}
 
-// backfillChannelNames starts one lookup for every unnamed channel rule, at most once per console session.
+// backfillChannelNames starts one lookup for the unnamed channels of drafts (any tab) and rules, at most once per
+// console session.
 func (m *model) backfillChannelNames() tea.Cmd {
 	if m.namesBackfilled {
 		return nil
 	}
-	needed := false
-	for _, r := range m.autosend.rules {
-		needed = needed || r.needsChannelName()
+	m.namesBackfilled = true
+	needed, err := m.store.NeedsChannelNames(time.Now())
+	if err != nil {
+		m.status = mutedStatus(T("status.channelNamesFailed", err))
+		return nil
 	}
 	if !needed {
 		return nil
 	}
-	m.namesBackfilled = true
 	return func() tea.Msg {
 		names, err := listChannelNames()
 		return channelNamesMsg{names: names, err: err}
 	}
 }
 
-// applyChannelNames saves names on channel rules that still lack one. A failed lookup only shows a muted line, and
-// only when the status line is free; the flash A left (naming the channel by ID) then stays as it is.
+// applyChannelNames caches every listed name. A failed lookup only shows a muted line, and only when the status
+// line is free; the flash A left (naming the channel by ID) then stays as it is.
 func (m *model) applyChannelNames(msg channelNamesMsg) {
 	if msg.err != nil {
 		if m.status == "" {
@@ -115,18 +117,11 @@ func (m *model) applyChannelNames(msg channelNamesMsg) {
 		}
 		return
 	}
-	m.syncAutosend()
-	save := map[string]string{}
-	for _, r := range m.autosend.rules {
-		if name := msg.names[r.Target]; name != "" && r.needsChannelName() {
-			save[r.Target] = name
-		}
-	}
-	if len(save) == 0 {
+	if len(msg.names) == 0 {
 		return
 	}
-	if err := m.store.SetAutosendChannelNames(save); err != nil {
-		m.status = "✕ " + T("status.saveRuleFailed", err)
+	if err := m.store.SetChannelNames(msg.names); err != nil {
+		m.status = "✕ " + T("status.channelNamesFailed", err)
 		return
 	}
 	m.reloadDrafts(false)
