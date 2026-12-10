@@ -1,0 +1,390 @@
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+)
+
+const padX = 1
+
+var (
+	colorPrimary, colorSecond, colorMuted, colorRule, colorBlue, colorGreen, colorAmber, colorRed lipgloss.Color
+	colorPillBg, colorSelBg, colorSelSub, colorCodeBg, colorCodeFg                                lipgloss.Color
+
+	styleHeaderTitle, styleHeaderMeta, styleRule                                     lipgloss.Style
+	styleTabActive, styleTabInactive                                                 lipgloss.Style
+	styleDotPending, styleDotSent, styleDotSkipped                                   lipgloss.Style
+	styleRowTitle, styleRowMeta, styleRowSelBar, styleRowSelSubBar, styleGroupHeader lipgloss.Style
+	styleBodySection, styleBodyMetaLabel, styleBodyMetaValue                         lipgloss.Style
+	styleHeading, styleBullet, styleBracket, styleCode, styleQuote, styleSignature   lipgloss.Style
+	styleBodyText                                                                    lipgloss.Style
+	styleStatusOK, styleStatusErr, styleStatusWarn                                   lipgloss.Style
+	styleKeyName, styleKeyDesc, styleKeySep                                          lipgloss.Style
+	styleConfirmBox, styleConfirmHead                                                lipgloss.Style
+)
+
+var (
+	reInlineCode = regexp.MustCompile("`([^`\n]+)`")
+	reModuleTag  = regexp.MustCompile(`【[^】\n]+】`)
+)
+
+func innerWidth(totalWidth int) int {
+	w := totalWidth - padX*2
+	if w < 1 {
+		return 1
+	}
+	return w
+}
+
+func fitLine(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\r", "")
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = s[:idx]
+	}
+	return ansi.Truncate(s, width, "…")
+}
+
+func padLeftLine(s string, totalWidth int) string {
+	w := innerWidth(totalWidth)
+	return strings.Repeat(" ", padX) + fitLine(s, w)
+}
+
+func fillRow(styledLine string, totalWidth int, bg lipgloss.Color) string {
+	w := innerWidth(totalWidth)
+	truncated := ansi.Truncate(styledLine, w, "…")
+	used := ansi.StringWidth(truncated)
+	padRight := max(0, totalWidth-padX-used)
+	left := lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", padX))
+	right := lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", padRight))
+	return left + truncated + right
+}
+
+func renderHairline(totalWidth int) string {
+	w := innerWidth(totalWidth)
+	return strings.Repeat(" ", padX) + styleRule.Render(strings.Repeat("─", w))
+}
+
+func renderHeaderRow(leftTitle, rightMeta string, totalWidth int) string {
+	w := innerWidth(totalWidth)
+	leftW := ansi.StringWidth(leftTitle)
+	rightW := ansi.StringWidth(rightMeta)
+	if rightMeta != "" && leftW+2+rightW <= w {
+		gap := w - leftW - rightW
+		return strings.Repeat(" ", padX) + leftTitle + strings.Repeat(" ", gap) + rightMeta
+	}
+	return padLeftLine(leftTitle, totalWidth)
+}
+
+func renderTabs(active boxKind, counts boxCounts, rightMeta string, totalWidth int) string {
+	tabs := []struct {
+		kind  boxKind
+		count int
+	}{
+		{boxPending, counts.Pending},
+		{boxSent, counts.Sent},
+		{boxSkipped, counts.Skipped},
+	}
+
+	parts := make([]string, 0, len(tabs))
+	for _, t := range tabs {
+		label := fmt.Sprintf("%s %d", t.kind.label(), t.count)
+		if t.kind == active {
+			parts = append(parts, styleTabActive.Render(label))
+		} else {
+			parts = append(parts, styleTabInactive.Render(label))
+		}
+	}
+	return renderHeaderRow(strings.Join(parts, " "), styleHeaderMeta.Render(rightMeta), totalWidth)
+}
+
+func boxDot(kind boxKind, selected bool) string {
+	if selected {
+		switch kind {
+		case boxPending:
+			return "●"
+		case boxSent:
+			return "✓"
+		default:
+			return "○"
+		}
+	}
+	switch kind {
+	case boxPending:
+		return styleDotPending.Render("●")
+	case boxSent:
+		return styleDotSent.Render("✓")
+	default:
+		return styleDotSkipped.Render("○")
+	}
+}
+
+func draftSubline(d Draft) string {
+	var parts []string
+	if d.Topic != "" {
+		parts = append(parts, d.Topic)
+	}
+	if kind := conversationKind(d); kind != "" {
+		parts = append(parts, kind)
+	}
+	if ts := shortTime(d); ts != "" {
+		parts = append(parts, ts)
+	}
+	return strings.Join(parts, " · ")
+}
+
+// conversationKind is DM / Thread / Channel; shared by the list subtitle and conversation grouping.
+func conversationKind(d Draft) string {
+	switch {
+	case d.Meta.ThreadTS != "":
+		return "Thread"
+	case strings.HasPrefix(d.Meta.Channel, "D"):
+		return "DM"
+	case d.Meta.Channel != "":
+		return "Channel"
+	}
+	return ""
+}
+
+// shortTime returns HH:MM of the created time (or updated time), accepting "2006-01-02 15:04" and RFC3339 (shown in local time).
+func shortTime(d Draft) string {
+	for _, v := range []string{d.Meta.Created, d.UpdatedAt} {
+		if v == "" {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339, v); err == nil {
+			return t.Local().Format("15:04")
+		}
+		if idx := strings.LastIndexAny(v, " T"); idx >= 0 {
+			v = v[idx+1:]
+		}
+		if len(v) >= 5 {
+			return v[:5]
+		}
+		return v
+	}
+	return ""
+}
+
+func formatDraftBody(body string, totalWidth int) string {
+	if strings.TrimSpace(body) == "" {
+		return padLeftLine(styleRowMeta.Render("No reply body"), totalWidth)
+	}
+	w := innerWidth(totalWidth)
+	if w < 10 {
+		w = 10
+	}
+
+	rawLines := strings.Split(body, "\n")
+	out := make([]string, 0, len(rawLines))
+	prefix := strings.Repeat(" ", padX)
+
+	for i, line := range rawLines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			out = append(out, "")
+			continue
+		}
+
+		var styled string
+		switch {
+		case i == len(rawLines)-1 && strings.HasPrefix(trimmed, "_") && strings.HasSuffix(trimmed, "_") && len(trimmed) > 2:
+			styled = renderSlackInline(stripSignatureMarks(trimmed), styleSignature, false)
+		case strings.HasPrefix(trimmed, "#"):
+			styled = styleHeading.Render(line)
+		case strings.HasPrefix(trimmed, ">"):
+			styled = styleQuote.Render("▎ " + strings.TrimSpace(strings.TrimPrefix(trimmed, ">")))
+		default:
+			styled = styleInlineMarkdown(line)
+		}
+
+		wrapped := ansi.Wrap(styled, w, "")
+		for _, wl := range strings.Split(wrapped, "\n") {
+			out = append(out, prefix+wl)
+		}
+	}
+
+	return strings.Join(out, "\n")
+}
+
+func styleInlineMarkdown(line string) string {
+	prefix := ""
+	rest := line
+	leading := len(line) - len(strings.TrimLeft(line, " "))
+	indent := line[:leading]
+	afterIndent := line[leading:]
+	for _, b := range []string{"• ", "- ", "* "} {
+		if strings.HasPrefix(afterIndent, b) {
+			prefix = indent + styleBullet.Render(b[:len(b)-1]) + " "
+			rest = afterIndent[len(b):]
+			break
+		}
+	}
+
+	return prefix + renderSlackInline(rest, lipgloss.Style{}, true)
+}
+
+func formatScrollHint(percent float64, totalLines, viewHeight int) string {
+	if totalLines <= viewHeight || viewHeight <= 0 {
+		return ""
+	}
+	pct := int(percent * 100)
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
+	return fmt.Sprintf(" · %d%%", pct)
+}
+
+func renderStatusLine(status string, totalWidth int) string {
+	first := strings.SplitN(status, "\n", 2)[0]
+	if first == "" {
+		return ""
+	}
+	var styled string
+	switch {
+	case strings.HasPrefix(first, "✓"), strings.HasPrefix(first, "✅"):
+		styled = styleStatusOK.Render(first)
+	case strings.HasPrefix(first, "✕"), strings.HasPrefix(first, "❌"):
+		styled = styleStatusErr.Render(first)
+	default:
+		styled = styleStatusWarn.Render(first)
+	}
+	return padLeftLine(styled, totalWidth)
+}
+
+type shortcutItem struct {
+	key  string
+	desc string
+}
+
+type shortcutEntry struct {
+	key  string
+	desc string
+}
+
+type shortcutGroup struct {
+	title   string
+	entries []shortcutEntry
+}
+
+func renderSingleLineShortcuts(items []shortcutItem, totalWidth int) string {
+	w := innerWidth(totalWidth)
+	sep := styleKeySep.Render(" · ")
+	sepW := ansi.StringWidth(" · ")
+
+	var line strings.Builder
+	curW := 0
+	truncated := false
+
+	for _, it := range items {
+		token := styleKeyName.Render(it.key) + " " + styleKeyDesc.Render(it.desc)
+		tokenW := ansi.StringWidth(it.key) + 1 + ansi.StringWidth(it.desc)
+
+		if curW == 0 {
+			if tokenW > w {
+				return padLeftLine(token, totalWidth)
+			}
+			line.WriteString(token)
+			curW = tokenW
+			continue
+		}
+		// Reserve 2 columns for trailing " …" if we still have remaining items.
+		if curW+sepW+tokenW+2 <= w {
+			line.WriteString(sep)
+			line.WriteString(token)
+			curW += sepW + tokenW
+		} else {
+			truncated = true
+			break
+		}
+	}
+
+	if truncated && curW+2 <= w {
+		line.WriteString(" ")
+		line.WriteString(styleKeyDesc.Render("…"))
+	}
+	return padLeftLine(line.String(), totalWidth)
+}
+
+func renderShortcutGroup(g shortcutGroup, keyColW, colW int) []string {
+	var out []string
+	out = append(out, fitLine(styleHeaderTitle.Render(g.title), colW))
+	for _, e := range g.entries {
+		kw := ansi.StringWidth(e.key)
+		pad := max(1, keyColW-kw)
+		row := styleHeading.Render(e.key) + strings.Repeat(" ", pad) + styleRowTitle.Render(e.desc)
+		out = append(out, fitLine(row, colW))
+	}
+	return out
+}
+
+func renderHelpColumns(leftGroups, rightGroups []shortcutGroup, totalWidth, bodyHeight int) []string {
+	w := innerWidth(totalWidth)
+	var content []string
+	content = append(content, padLeftLine(styleHeaderTitle.Render("Shortcuts"), totalWidth))
+	content = append(content, "")
+
+	if w < 46 {
+		// Narrow pane: stack vertically.
+		all := append(append([]shortcutGroup(nil), leftGroups...), rightGroups...)
+		for gi, g := range all {
+			if gi > 0 {
+				content = append(content, "")
+			}
+			for _, line := range renderShortcutGroup(g, 11, w) {
+				content = append(content, padLeftLine(line, totalWidth))
+			}
+		}
+	} else {
+		colGap := 3
+		leftW := (w - colGap) / 2
+		rightW := w - colGap - leftW
+
+		var leftCol, rightCol []string
+		for gi, g := range leftGroups {
+			if gi > 0 {
+				leftCol = append(leftCol, "")
+			}
+			leftCol = append(leftCol, renderShortcutGroup(g, 10, leftW)...)
+		}
+		for gi, g := range rightGroups {
+			if gi > 0 {
+				rightCol = append(rightCol, "")
+			}
+			rightCol = append(rightCol, renderShortcutGroup(g, 10, rightW)...)
+		}
+
+		maxRows := max(len(leftCol), len(rightCol))
+		for i := 0; i < maxRows; i++ {
+			l := ""
+			if i < len(leftCol) {
+				l = leftCol[i]
+			}
+			r := ""
+			if i < len(rightCol) {
+				r = rightCol[i]
+			}
+			lw := ansi.StringWidth(l)
+			pad := max(0, leftW-lw)
+			row := l + strings.Repeat(" ", pad+colGap) + r
+			content = append(content, padLeftLine(row, totalWidth))
+		}
+	}
+
+	if len(content) > bodyHeight {
+		content = content[:bodyHeight]
+	}
+	for len(content) < bodyHeight {
+		content = append(content, "")
+	}
+	return content
+}

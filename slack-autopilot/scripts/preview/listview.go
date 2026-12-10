@@ -1,0 +1,204 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+type groupMode int
+
+const (
+	groupNone groupMode = iota
+	groupRecipient
+	groupDate
+	groupKind
+	groupChannel
+	groupModeCount
+)
+
+var groupModeNames = []string{"none", "recipient", "date", "kind", "channel"}
+var groupModeLabels = []string{"No grouping", "By recipient", "By date", "By conversation", "By channel"}
+
+func (g groupMode) name() string  { return groupModeNames[g] }
+func (g groupMode) label() string { return groupModeLabels[g] }
+
+func parseGroupMode(name string) groupMode {
+	for i, n := range groupModeNames {
+		if n == name {
+			return groupMode(i)
+		}
+	}
+	return groupNone
+}
+
+type layoutMode int
+
+const (
+	layoutNormal layoutMode = iota
+	layoutListFull
+	layoutBodyFull
+)
+
+// viewItem is one draft in the list; Ordinal is its 1-based position in the full queue of the current status tab.
+// Grouping and search never change it; the main session's "send 2" relies on it.
+type viewItem struct {
+	Draft   Draft
+	Ordinal int
+	Group   string
+}
+
+func draftMatches(d Draft, query string) bool {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return true
+	}
+	for _, field := range []string{d.Meta.To, d.Topic, d.Body, d.Context, d.Evidence, d.Meta.Channel, d.ID} {
+		if strings.Contains(strings.ToLower(field), q) {
+			return true
+		}
+	}
+	return false
+}
+
+func draftDate(d Draft) string {
+	for _, v := range []string{d.Meta.Created, d.UpdatedAt} {
+		if len(v) >= 10 {
+			return v[:10]
+		}
+	}
+	return ""
+}
+
+func groupKey(d Draft, mode groupMode, now time.Time) string {
+	switch mode {
+	case groupRecipient:
+		return fallback(d.Meta.To, "(unknown recipient)")
+	case groupDate:
+		switch draftDate(d) {
+		case now.Format("2006-01-02"):
+			return "Today"
+		case now.AddDate(0, 0, -1).Format("2006-01-02"):
+			return "Yesterday"
+		}
+		return "Earlier"
+	case groupKind:
+		return fallback(conversationKind(d), "(unknown type)")
+	case groupChannel:
+		return fallback(d.Meta.Channel, "(no channel)")
+	}
+	return ""
+}
+
+func fallback(v, def string) string {
+	if strings.TrimSpace(v) == "" {
+		return def
+	}
+	return v
+}
+
+// buildView filters then groups: groups in first-seen order, queue order kept within each group.
+func buildView(drafts []Draft, query string, mode groupMode, now time.Time) []viewItem {
+	var order []string
+	byGroup := map[string][]viewItem{}
+	for i, d := range drafts {
+		if !draftMatches(d, query) {
+			continue
+		}
+		key := groupKey(d, mode, now)
+		if _, seen := byGroup[key]; !seen {
+			order = append(order, key)
+		}
+		byGroup[key] = append(byGroup[key], viewItem{Draft: d, Ordinal: i + 1, Group: key})
+	}
+	out := make([]viewItem, 0, len(drafts))
+	for _, key := range order {
+		out = append(out, byGroup[key]...)
+	}
+	return out
+}
+
+func viewDrafts(items []viewItem) []Draft {
+	out := make([]Draft, len(items))
+	for i, it := range items {
+		out[i] = it.Draft
+	}
+	return out
+}
+
+func groupSizes(items []viewItem) map[string]int {
+	sizes := map[string]int{}
+	for _, it := range items {
+		sizes[it.Group]++
+	}
+	return sizes
+}
+
+// listLines renders the whole list (with group headers) and returns the selected item's row range [selFirst, selLast].
+func listLines(items []viewItem, selected int, mode groupMode, kind boxKind, twoLines bool, width int) (lines []string, selFirst, selLast int) {
+	selFirst, selLast = -1, -1
+	sizes := groupSizes(items)
+	prevGroup := ""
+	for i, it := range items {
+		if mode != groupNone && (i == 0 || it.Group != prevGroup) {
+			header := fmt.Sprintf("%s · %d", it.Group, sizes[it.Group])
+			lines = append(lines, padLeftLine(styleGroupHeader.Render(header), width))
+		}
+		prevGroup = it.Group
+		isSel := i == selected
+		if isSel {
+			selFirst = len(lines)
+		}
+		lines = append(lines, renderListRow(it, isSel, kind, twoLines, width)...)
+		if isSel {
+			selLast = len(lines) - 1
+		}
+	}
+	return lines, selFirst, selLast
+}
+
+func renderListRow(it viewItem, selected bool, kind boxKind, twoLines bool, width int) []string {
+	d := it.Draft
+	dot := boxDot(kind, selected)
+	if twoLines {
+		title := fmt.Sprintf("%d  %s", it.Ordinal, d.Meta.To)
+		sub := "    " + draftSubline(d)
+		if selected {
+			return []string{
+				fillRow(styleRowSelBar.Render(fmt.Sprintf("› %s %s", dot, title)), width, colorSelBg),
+				fillRow(styleRowSelSubBar.Render(sub), width, colorSelSub),
+			}
+		}
+		return []string{
+			padLeftLine(fmt.Sprintf("  %s %s", dot, styleRowTitle.Render(title)), width),
+			padLeftLine(styleRowMeta.Render(sub), width),
+		}
+	}
+	label := fmt.Sprintf("%d  %s · %s", it.Ordinal, d.Meta.To, d.Topic)
+	if selected {
+		return []string{fillRow(styleRowSelBar.Render(fmt.Sprintf("› %s %s", dot, label)), width, colorSelBg)}
+	}
+	return []string{padLeftLine(fmt.Sprintf("  %s %s", dot, styleRowTitle.Render(label)), width)}
+}
+
+// windowLines cuts height rows, keeping the selected item fully visible and, when possible, its group header above it.
+func windowLines(lines []string, selFirst, selLast, height int) []string {
+	if height <= 0 {
+		return nil
+	}
+	if len(lines) <= height {
+		return lines
+	}
+	start := 0
+	if selFirst >= 0 {
+		selH := selLast - selFirst + 1
+		start = selFirst - max(0, (height-selH)/2)
+		if start < 0 {
+			start = 0
+		}
+		if start+height > len(lines) {
+			start = len(lines) - height
+		}
+	}
+	return lines[start : start+height]
+}
