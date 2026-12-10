@@ -244,6 +244,11 @@ func formatScrollHint(percent float64, totalLines, viewHeight int) string {
 	return fmt.Sprintf(" · %d%%", pct)
 }
 
+// mutedPrefix marks a status line drawn muted: background news that must not look like a warning.
+const mutedPrefix = "\x00muted:"
+
+func mutedStatus(text string) string { return mutedPrefix + text }
+
 func renderStatusLine(status string, totalWidth int) string {
 	first := strings.SplitN(status, "\n", 2)[0]
 	if first == "" {
@@ -255,6 +260,8 @@ func renderStatusLine(status string, totalWidth int) string {
 		styled = styleStatusOK.Render(first)
 	case strings.HasPrefix(first, "✕"), strings.HasPrefix(first, "❌"):
 		styled = styleStatusErr.Render(first)
+	case strings.HasPrefix(first, mutedPrefix):
+		styled = styleRowMeta.Render(strings.TrimPrefix(first, mutedPrefix))
 	default:
 		styled = styleStatusWarn.Render(first)
 	}

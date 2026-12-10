@@ -185,8 +185,13 @@ var catalogZhHans = map[string]string{
 	"status.autoFailedFor":          "自动发送给 %s 失败：%s",
 	"status.autoFailed":             "自动发送失败：%v",
 
+	"status.channelNamesFailed": "无法获取频道名：%v",
+
 	"rule.all":     "全部草稿",
 	"rule.channel": "频道 %s",
+	"rule.dm":      "与 %s 的私聊",
+
+	"cli.channelNameUnknown": "频道名未知，规则显示为 ID：%v",
 
 	"note.startedOne": "1 条待审核草稿将在 %s后发送",
 	"note.started":    "%d 条待审核草稿将在 %s后发送",
@@ -251,6 +256,7 @@ var catalogZhHans = map[string]string{
 	"settings.ruleAll":          "全部草稿",
 	"settings.ruleChannel":      "频道 %s",
 	"settings.ruleChannelFrom":  "频道 %s（从 %s 的草稿添加）",
+	"settings.ruleDM":           "与 %s 的私聊",
 	"settings.rulePerson":       "联系人 %s（%s）",
 	"settings.rulePersonID":     "联系人 %s",
 	"settings.countingDown":     "%d 条倒计时中",

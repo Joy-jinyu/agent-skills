@@ -185,8 +185,13 @@ var catalogKo = map[string]string{
 	"status.autoFailedFor":          "%s 자동 전송 실패: %s",
 	"status.autoFailed":             "자동 전송 실패: %v",
 
+	"status.channelNamesFailed": "채널 이름을 가져올 수 없습니다: %v",
+
 	"rule.all":     "모든 초안",
 	"rule.channel": "채널 %s",
+	"rule.dm":      "%s 님과의 DM",
+
+	"cli.channelNameUnknown": "채널 이름을 알 수 없어 규칙은 ID로 표시됩니다: %v",
 
 	"note.startedOne": "검토 대기 초안 1개가 %s 후 전송됩니다",
 	"note.started":    "검토 대기 초안 %d개가 %s 후 전송됩니다",
@@ -251,6 +256,7 @@ var catalogKo = map[string]string{
 	"settings.ruleAll":          "모든 초안",
 	"settings.ruleChannel":      "채널 %s",
 	"settings.ruleChannelFrom":  "채널 %s (%s 님의 초안에서 추가)",
+	"settings.ruleDM":           "%s 님과의 DM",
 	"settings.rulePerson":       "사람 %s (%s)",
 	"settings.rulePersonID":     "사람 %s",
 	"settings.countingDown":     "%d개 카운트다운 중",

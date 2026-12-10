@@ -258,13 +258,18 @@ func onOff(on bool) string {
 }
 
 // settingsRuleLabel names a rule by kind and target. A channel rule's label is the recipient of the draft it was
-// added from, not the channel's name.
+// added from, not the channel's name, so a known name replaces it.
 func settingsRuleLabel(r AutosendRule) string {
 	switch r.Kind {
 	case "all":
 		return T("settings.ruleAll")
 	case "channel":
-		if r.Label != "" {
+		switch {
+		case r.ChannelName != "":
+			return T("settings.ruleChannel", "#"+r.ChannelName)
+		case strings.HasPrefix(r.Target, "D") && r.Label != "":
+			return T("settings.ruleDM", r.Label)
+		case r.Label != "":
 			return T("settings.ruleChannelFrom", r.Target, r.Label)
 		}
 		return T("settings.ruleChannel", r.Target)

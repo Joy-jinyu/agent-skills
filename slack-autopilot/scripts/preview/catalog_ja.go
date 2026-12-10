@@ -185,8 +185,13 @@ var catalogJa = map[string]string{
 	"status.autoFailedFor":          "%s への自動送信に失敗しました: %s",
 	"status.autoFailed":             "自動送信に失敗しました: %v",
 
+	"status.channelNamesFailed": "チャンネル名を取得できません: %v",
+
 	"rule.all":     "すべての下書き",
 	"rule.channel": "チャンネル %s",
+	"rule.dm":      "%s との DM",
+
+	"cli.channelNameUnknown": "チャンネル名が不明なため、ルールは ID で表示されます: %v",
 
 	"note.startedOne": "確認待ちの下書き1件を%s後に送信します",
 	"note.started":    "確認待ちの下書き%d件を%s後に送信します",
@@ -251,6 +256,7 @@ var catalogJa = map[string]string{
 	"settings.ruleAll":          "すべての下書き",
 	"settings.ruleChannel":      "チャンネル %s",
 	"settings.ruleChannelFrom":  "チャンネル %s（%s さんの下書きから追加）",
+	"settings.ruleDM":           "%s との DM",
 	"settings.rulePerson":       "相手 %s（%s）",
 	"settings.rulePersonID":     "相手 %s",
 	"settings.countingDown":     "%d 件カウントダウン中",

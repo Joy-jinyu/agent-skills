@@ -491,7 +491,7 @@ func TestTUIToggleRuleShowsCountdown(t *testing.T) {
 	if cfg, _ = store.AutosendConfig(); len(cfg.rules) != 1 || cfg.rules[0].Kind != "channel" || cfg.rules[0].Target != dmID {
 		t.Fatalf("A should add a channel rule, got %+v", cfg.rules)
 	}
-	if view = screen(t, m, 80, 24); !strings.Contains(view, "Auto-send on for channel "+dmID) || !hasCountdown(view, "2  Bob  ⏱ 60s") {
+	if view = screen(t, m, 80, 24); !strings.Contains(view, "Auto-send on for direct message with Bob") || !hasCountdown(view, "2  Bob  ⏱ 60s") {
 		t.Fatalf("channel rule should show countdown on Bob:\n%s", view)
 	}
 }

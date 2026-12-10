@@ -83,6 +83,8 @@ type AutosendRule struct {
 	Target    string `json:"target"`
 	Label     string `json:"label,omitempty"`
 	CreatedAt string `json:"created_at,omitempty"`
+	// ChannelName is the Slack name of a channel rule's channel, without "#"; empty until looked up.
+	ChannelName string `json:"channel_name"`
 }
 
 func (r AutosendRule) matches(d Draft) bool {
@@ -114,9 +116,36 @@ func (r AutosendRule) describeLocal() string {
 	case "all":
 		return T("rule.all")
 	case "channel":
-		return T("rule.channel", r.Target)
+		return fallback(r.channelTitle(), T("rule.channel", r.Target))
 	}
 	return fallback(r.Label, r.Target)
+}
+
+// channelTitle names a channel rule for people: "#name", or who a D… channel is with. Empty when neither is known.
+func (r AutosendRule) channelTitle() string {
+	switch {
+	case r.Kind != "channel":
+		return ""
+	case r.ChannelName != "":
+		return "#" + r.ChannelName
+	case strings.HasPrefix(r.Target, "D") && r.Label != "":
+		return T("rule.dm", r.Label)
+	}
+	return ""
+}
+
+// needsChannelName reports a channel rule whose name is unknown but can be looked up (1:1 DMs have none).
+func (r AutosendRule) needsChannelName() bool {
+	return r.Kind == "channel" && r.ChannelName == "" && namedChannel(r.Target)
+}
+
+func (c autosendConfig) rule(kind, target string) (AutosendRule, bool) {
+	for _, r := range c.rules {
+		if r.Kind == kind && r.Target == target {
+			return r, true
+		}
+	}
+	return AutosendRule{}, false
 }
 
 func validateAutosendTarget(kind, target string) error {
@@ -176,39 +205,42 @@ CREATE TABLE IF NOT EXISTS autosend_rules (
     target     TEXT NOT NULL DEFAULT '',
     label      TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT '',
+    channel_name TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(kind, target)
 )`); err != nil {
 		return fmt.Errorf("create autosend_rules: %w", err)
 	}
-	for _, col := range []struct{ name, ddl string }{
-		{"recipient_user", "recipient_user TEXT NOT NULL DEFAULT ''"},
-		{"auto_send_at", "auto_send_at TEXT NOT NULL DEFAULT ''"},
-		{"auto_send_cancelled", "auto_send_cancelled INTEGER NOT NULL DEFAULT 0"},
-		{"claimed_at", "claimed_at TEXT NOT NULL DEFAULT ''"},
-		{"claim_token", "claim_token TEXT NOT NULL DEFAULT ''"},
+	for _, col := range []struct{ table, name, ddl string }{
+		{"drafts", "recipient_user", "recipient_user TEXT NOT NULL DEFAULT ''"},
+		{"drafts", "auto_send_at", "auto_send_at TEXT NOT NULL DEFAULT ''"},
+		{"drafts", "auto_send_cancelled", "auto_send_cancelled INTEGER NOT NULL DEFAULT 0"},
+		{"drafts", "claimed_at", "claimed_at TEXT NOT NULL DEFAULT ''"},
+		{"drafts", "claim_token", "claim_token TEXT NOT NULL DEFAULT ''"},
+		{"autosend_rules", "channel_name", "channel_name TEXT NOT NULL DEFAULT ''"},
 	} {
-		has, err := draftsHasColumn(db, col.name)
+		has, err := tableHasColumn(db, col.table, col.name)
 		if err != nil {
 			return err
 		}
 		if has {
 			continue
 		}
-		if _, err := db.Exec("ALTER TABLE drafts ADD COLUMN " + col.ddl); err != nil {
+		if _, err := db.Exec("ALTER TABLE " + col.table + " ADD COLUMN " + col.ddl); err != nil {
 			// Another process may have added it between the check and the ALTER.
-			if has, _ := draftsHasColumn(db, col.name); has {
+			if has, _ := tableHasColumn(db, col.table, col.name); has {
 				continue
 			}
-			return fmt.Errorf("add drafts.%s: %w", col.name, err)
+			return fmt.Errorf("add %s.%s: %w", col.table, col.name, err)
 		}
 	}
 	return nil
 }
 
-func draftsHasColumn(db *sql.DB, name string) (bool, error) {
-	rows, err := db.Query(`PRAGMA table_info(drafts)`)
+// tableHasColumn checks one of this file's own tables; table is never user input (PRAGMA takes no bound name).
+func tableHasColumn(db *sql.DB, table, name string) (bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
-		return false, fmt.Errorf("read drafts columns: %w", err)
+		return false, fmt.Errorf("read %s columns: %w", table, err)
 	}
 	defer rows.Close()
 	found := false
@@ -253,14 +285,14 @@ func loadAutosendConfig(q dbtx) (autosendConfig, error) {
 		}
 		cfg.delay = n
 	}
-	rows, err := q.Query(`SELECT kind, target, label, created_at FROM autosend_rules ORDER BY created_at, kind, target`)
+	rows, err := q.Query(`SELECT kind, target, label, created_at, channel_name FROM autosend_rules ORDER BY created_at, kind, target`)
 	if err != nil {
 		return cfg, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var r AutosendRule
-		if err := rows.Scan(&r.Kind, &r.Target, &r.Label, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.Kind, &r.Target, &r.Label, &r.CreatedAt, &r.ChannelName); err != nil {
 			return cfg, err
 		}
 		cfg.rules = append(cfg.rules, r)
@@ -383,6 +415,18 @@ func (s *Store) AddAutosendRule(kind, target, label string) (countdownChanges, e
 			ON CONFLICT(kind, target) DO UPDATE SET label = excluded.label
 		`, kind, target, label, nowTimestamp())
 		return err
+	})
+}
+
+// SetAutosendChannelNames saves looked-up names (channel ID → name) on the channel rules with those IDs.
+func (s *Store) SetAutosendChannelNames(names map[string]string) error {
+	return s.immediateTx(func(tx dbtx) error {
+		for id, name := range names {
+			if _, err := tx.Exec(`UPDATE autosend_rules SET channel_name = ? WHERE kind = 'channel' AND target = ?`, name, id); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -587,6 +631,9 @@ func runAutosendCLI(root string, args []string) int {
 		}
 		if sub == "add" {
 			changes, err = store.AddAutosendRule(kind, target, *labelFlag)
+			if err == nil && kind == "channel" && namedChannel(target) {
+				err = storeChannelName(store, target)
+			}
 		} else {
 			changes, err = store.RemoveAutosendRule(kind, target)
 		}
@@ -620,6 +667,17 @@ func runAutosendCLI(root string, args []string) int {
 		fmt.Println(note)
 	}
 	return printAutosendStatus(store, *jsonFlag)
+}
+
+// storeChannelName looks up a channel rule's name and saves it. A failed lookup keeps the rule and only prints a
+// note; a failed save is an error.
+func storeChannelName(store *Store, target string) error {
+	name, err := lookupChannelName(target)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, T("cli.channelNameUnknown", err))
+		return nil
+	}
+	return store.SetAutosendChannelNames(map[string]string{target: name})
 }
 
 // mustDelay reads the delay for messages; a read error falls back to the default (status prints the real error).
@@ -748,8 +806,8 @@ func printAutosendStatus(store *Store, asJSON bool) int {
 		fmt.Println(T("cli.auto.rules"))
 		for _, r := range rules {
 			line := "  " + strings.TrimSpace(r.Kind+" "+r.Target)
-			if r.Label != "" {
-				line += " (" + r.Label + ")"
+			if extra := fallback(r.channelTitle(), r.Label); extra != "" {
+				line += " (" + extra + ")"
 			}
 			fmt.Println(line)
 		}

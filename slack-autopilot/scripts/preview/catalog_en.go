@@ -186,8 +186,13 @@ var catalogEn = map[string]string{
 	"status.autoFailedFor":          "Auto-send to %s failed: %s",
 	"status.autoFailed":             "Auto-send failed: %v",
 
+	"status.channelNamesFailed": "Channel names unavailable: %v",
+
 	"rule.all":     "all drafts",
 	"rule.channel": "channel %s",
+	"rule.dm":      "direct message with %s",
+
+	"cli.channelNameUnknown": "Channel name unknown, the rule shows its ID: %v",
 
 	"note.startedOne": "1 pending draft will send in %s",
 	"note.started":    "%d pending drafts will send in %s",
@@ -252,6 +257,7 @@ var catalogEn = map[string]string{
 	"settings.ruleAll":          "All drafts",
 	"settings.ruleChannel":      "Channel %s",
 	"settings.ruleChannelFrom":  "Channel %s (added from %s's draft)",
+	"settings.ruleDM":           "Direct message with %s",
 	"settings.rulePerson":       "Person %s (%s)",
 	"settings.rulePersonID":     "Person %s",
 	"settings.countingDown":     "%d counting down",

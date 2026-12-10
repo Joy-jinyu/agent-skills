@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// dmLookupTimeout bounds each slackctl call made while looking up who a DM is with.
+// dmLookupTimeout bounds each slackctl call made by runSlackctlJSON (DM partner and channel name lookups).
 var dmLookupTimeout = 15 * time.Second
 
 const dmLookupMessages = 50
@@ -42,6 +42,43 @@ func lookupDMPartner(channel string) (string, error) {
 		}
 	}
 	return "", errNoDMPartner
+}
+
+const channelListLimit = 1000
+
+// listChannelNames lists the channels slackctl can see (public, private and group DMs) in one call: ID → name.
+func listChannelNames() (map[string]string, error) {
+	var chans []struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := runSlackctlJSON(&chans, "channel", "list", "--types", "public_channel,private_channel,mpim", "--limit", fmt.Sprint(channelListLimit)); err != nil {
+		return nil, err
+	}
+	names := make(map[string]string, len(chans))
+	for _, c := range chans {
+		if c.ID != "" && c.Name != "" {
+			names[c.ID] = c.Name
+		}
+	}
+	return names, nil
+}
+
+// lookupChannelName returns a channel's name; a failed listing or an ID not in it returns "" and an error.
+func lookupChannelName(id string) (string, error) {
+	names, err := listChannelNames()
+	if err != nil {
+		return "", err
+	}
+	if name := names[id]; name != "" {
+		return name, nil
+	}
+	return "", fmt.Errorf("%s is not among the %d channels slackctl lists", id, len(names))
+}
+
+// namedChannel reports whether a channel ID can have a name: C… and G… channels do, 1:1 DMs (D…) do not.
+func namedChannel(id string) bool {
+	return strings.HasPrefix(id, "C") || strings.HasPrefix(id, "G")
 }
 
 func runSlackctlJSON(out any, args ...string) error {

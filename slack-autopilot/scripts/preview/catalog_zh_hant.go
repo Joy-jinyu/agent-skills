@@ -186,8 +186,13 @@ var catalogZhHant = map[string]string{
 	"status.autoFailedFor":          "自動傳送給 %s 失敗：%s",
 	"status.autoFailed":             "自動傳送失敗：%v",
 
+	"status.channelNamesFailed": "無法取得頻道名稱：%v",
+
 	"rule.all":     "所有草稿",
 	"rule.channel": "頻道 %s",
+	"rule.dm":      "與 %s 的私訊",
+
+	"cli.channelNameUnknown": "頻道名稱未知，規則以 ID 顯示：%v",
 
 	"note.startedOne": "1 則待審核草稿將在 %s後傳送",
 	"note.started":    "%d 則待審核草稿將在 %s後傳送",
@@ -252,6 +257,7 @@ var catalogZhHant = map[string]string{
 	"settings.ruleAll":          "所有草稿",
 	"settings.ruleChannel":      "頻道 %s",
 	"settings.ruleChannelFrom":  "頻道 %s（從 %s 的草稿新增）",
+	"settings.ruleDM":           "與 %s 的私訊",
 	"settings.rulePerson":       "聯絡人 %s（%s）",
 	"settings.rulePersonID":     "聯絡人 %s",
 	"settings.countingDown":     "%d 則倒數中",

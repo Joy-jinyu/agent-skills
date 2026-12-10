@@ -83,6 +83,9 @@ type model struct {
 	dmLookup    string // draft ID whose DM partner lookup is in flight
 	langErr     string // last language load error, shown once
 
+	// namesBackfilled: the once-per-session lookup of unnamed channel rules has started.
+	namesBackfilled bool
+
 	watchCh <-chan struct{}
 }
 
@@ -125,7 +128,7 @@ func (m *model) loadPreferences() {
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(waitFSChange(m.watchCh), m.nextTick())
+	return tea.Batch(waitFSChange(m.watchCh), m.nextTick(), func() tea.Msg { return backfillNamesMsg{} })
 }
 
 func (m *model) reloadDrafts(resetScrollIfChanged bool) {
@@ -472,6 +475,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applyDMPartner(msg)
 		return m, nil
 
+	case backfillNamesMsg:
+		return m, m.backfillChannelNames()
+
+	case channelNamesMsg:
+		m.applyChannelNames(msg)
+		return m, nil
+
 	case sendResultMsg:
 		m.sending = false
 		if msg.err == nil {
@@ -640,7 +650,7 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case ",":
 		m.openSettings()
-		return m, nil
+		return m, m.backfillChannelNames()
 	case "q", "ctrl+c":
 		return m, tea.Quit
 	case "tab", "right", "l":
