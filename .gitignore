@@ -1,0 +1,5 @@
+# Personal or company-specific rules for a skill stay on your machine.
+local.md
+.DS_Store
+# Built by `go build` inside a skill's Go package.
+slack-autopilot/scripts/preview/slack-autopilot-preview

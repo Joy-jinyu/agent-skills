@@ -1,0 +1,46 @@
+# agent-skills
+
+Skills for coding agents such as Claude Code and Codex. Each skill is a self-contained directory with a `SKILL.md` that the agent reads, plus any scripts it needs. The skills do not assume a particular model, agent CLI, or tmux layout.
+
+## Skills
+
+| Skill | What it does |
+| --- | --- |
+| [slack-autopilot](slack-autopilot/SKILL.md) | Watches Slack in real time, answers DMs and @mentions with evidence from your local code, only reports @channel / @here, queues replies that need review in a terminal draft console, and hands approved development work to a new tmux window. |
+
+## Install
+
+Clone the repository and link a skill into the skills directory your agent reads, for example:
+
+```sh
+git clone https://github.com/Joy-jinyu/agent-skills.git
+ln -s "$PWD/agent-skills/slack-autopilot" ~/.claude/skills/slack-autopilot
+```
+
+Then ask the agent to use it, for example `/slack-autopilot start` in Claude Code.
+
+## Local rules
+
+A skill can read an optional `local.md` next to its `SKILL.md` for settings that belong to you or your workplace: your name and form of address, reply language, signature, the repositories and API definitions to check, the issue tracker, CI commands, and branch naming. `local.md` is listed in `.gitignore` and never committed. Start from the skill's `local.example.md`.
+
+## slack-autopilot
+
+Requirements: [slackctl](https://github.com/cluas/slackctl) with imported credentials, `jq`, and Go 1.24 or later. tmux is optional and enables the preview panel, desktop reminders, forwarding, and development windows. The reminder script needs bash 4 or later; macOS ships bash 3.2, so install a newer one (for example `brew install bash`).
+
+The draft console is a terminal app built on first run by `scripts/autopilot.sh`. It stores drafts in `~/.slack-autopilot/autopilot.db` (override with `SLACK_AUTOPILOT_HOME`) and offers five themes, live search, grouping by recipient, date, conversation type, or channel, full-screen list and body views, and switchable reminders.
+
+```sh
+bash slack-autopilot/scripts/autopilot.sh preview          # open the draft console
+bash slack-autopilot/scripts/autopilot.sh draft list       # list pending drafts
+bash slack-autopilot/scripts/autopilot.sh notify interval 5m
+```
+
+Run the tests with `cd slack-autopilot/scripts/preview && go test ./...`.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE)
