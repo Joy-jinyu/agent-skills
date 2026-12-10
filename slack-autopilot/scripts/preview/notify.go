@@ -14,7 +14,7 @@ const (
 	minNotifyEvery     = 30
 )
 
-// notifyPresets are the reminder intervals (seconds) cycled by the i key.
+// notifyPresets are the reminder intervals (seconds) cycled by the i key and the Settings page.
 var notifyPresets = []int{60, 180, 300, 600, 900, 1800}
 
 // NotifySettings reads the review-nag.sh reminder switch and interval; defaults to on, 180 s.
@@ -53,13 +53,23 @@ func (s *Store) SetNotifyEvery(seconds int) error {
 	return s.SetState(stateNotifyEvery, strconv.Itoa(seconds))
 }
 
-func nextNotifyPreset(cur int) int {
-	for _, p := range notifyPresets {
-		if p > cur {
-			return p
+// stepPreset is the next preset above cur (step > 0) or the previous one below it, wrapping at either end;
+// a value between presets moves to its neighbour in that direction.
+func stepPreset(presets []int, cur, step int) int {
+	if step > 0 {
+		for _, p := range presets {
+			if p > cur {
+				return p
+			}
+		}
+		return presets[0]
+	}
+	for i := len(presets) - 1; i >= 0; i-- {
+		if presets[i] < cur {
+			return presets[i]
 		}
 	}
-	return notifyPresets[0]
+	return presets[len(presets)-1]
 }
 
 func formatInterval(seconds int) string {

@@ -67,6 +67,7 @@ type model struct {
 	confirmHeldAuto bool
 
 	showHelp bool
+	settings settingsPage
 
 	query     string
 	searching bool
@@ -141,6 +142,7 @@ func (m *model) reloadDrafts(resetScrollIfChanged bool) {
 	m.syncLanguage()
 	m.syncNotifySettings()
 	m.syncAutosend()
+	m.syncSettingsPage()
 	m.rebuildView(resetScrollIfChanged)
 }
 
@@ -331,6 +333,7 @@ func (m model) shortcutItems() []shortcutItem {
 	if m.activeBox == boxPending {
 		return []shortcutItem{
 			{key: "?", desc: T("key.help")},
+			{key: ",", desc: T("key.settings")},
 			{key: "↑↓/jk", desc: T("key.move")},
 			{key: "s", desc: T("key.send")},
 			{key: "e", desc: T("key.edit")},
@@ -344,6 +347,7 @@ func (m model) shortcutItems() []shortcutItem {
 	}
 	return []shortcutItem{
 		{key: "?", desc: T("key.help")},
+		{key: ",", desc: T("key.settings")},
 		{key: "tab", desc: T("key.status")},
 		{key: "↑↓/jk", desc: T("key.move")},
 		{key: "/", desc: T("key.search")},
@@ -509,6 +513,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.confirm != confirmNone {
 			return m.handleConfirmKey(msg)
 		}
+		if m.settings.open {
+			return m.handleSettingsKey(msg)
+		}
 		if m.showHelp {
 			return m.handleHelpKey(msg)
 		}
@@ -631,6 +638,9 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "?":
 		m.showHelp = true
 		return m, nil
+	case ",":
+		m.openSettings()
+		return m, nil
 	case "q", "ctrl+c":
 		return m, tea.Quit
 	case "tab", "right", "l":
@@ -669,52 +679,26 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "m":
-		m.group = (m.group + 1) % groupModeCount
-		m.saveState(stateGroupMode, m.group.name(), T("status.group", m.group.label()))
-		m.rebuildView(false)
+		m.stepGroup(1)
 		return m, nil
 	case "T":
-		m.themeIdx = (m.themeIdx + 1) % len(themes)
-		applyTheme(themes[m.themeIdx])
-		m.saveState(stateTheme, themes[m.themeIdx].Name, T("status.theme", themeLabel(themes[m.themeIdx])))
-		m.refreshViewportContent(false)
+		m.stepTheme(1)
 		return m, nil
 	case "z":
 		m.setLayout((m.layout + 1) % 3)
 		return m, nil
 	case "N":
-		if !m.syncNotifySettings() {
-			return m, nil
-		}
-		on := !m.notifyOn
-		if err := m.store.SetNotifyEnabled(on); err != nil {
-			m.status = "✕ " + T("status.saveReminderFailed", err)
-			return m, nil
-		}
-		m.notifyOn = on
-		m.status = "✓ " + T("status.remindersOff")
-		if on {
-			m.status = "✓ " + T("status.remindersOn", formatInterval(m.notifyEvery))
-		}
+		m.toggleReminders()
 		return m, nil
 	case "i":
-		if !m.syncNotifySettings() {
-			return m, nil
-		}
-		every := nextNotifyPreset(m.notifyEvery)
-		if err := m.store.SetNotifyEvery(every); err != nil {
-			m.status = "✕ " + T("status.saveIntervalFailed", err)
-			return m, nil
-		}
-		m.notifyEvery = every
-		m.status = "✓ " + T("status.interval", formatInterval(every))
+		m.stepReminderInterval(1)
 		return m, nil
 	case "a":
 		return m, m.toggleAutosendRule("user")
 	case "A":
 		return m, m.toggleAutosendRule("channel")
 	case "L":
-		m.cycleLanguage()
+		m.stepLanguage(1)
 		return m, nil
 	case "pgdown", "ctrl+d":
 		m.viewport.HalfPageDown()
@@ -958,6 +942,9 @@ func (m model) View() string {
 	// 3) Top divider
 	lines = append(lines, renderHairline(m.width))
 
+	if m.settings.open {
+		return m.renderSettings(lines)
+	}
 	if m.showHelp {
 		return m.renderHelp(lines)
 	}
@@ -1004,7 +991,8 @@ func (m model) renderHelp(headerLines []string) string {
 	leftGroups, rightGroups := helpGroups()
 	bodyHeight := max(1, m.height-len(headerLines)-2)
 	note := T("help.note")
-	body := renderHelpColumns(leftGroups, rightGroups, note, m.width, bodyHeight)
+	settingsHint := styleHeading.Render(",") + " " + styleRowTitle.Render(T("help.settings"))
+	body := renderHelpColumns(leftGroups, rightGroups, settingsHint, note, m.width, bodyHeight)
 
 	lines := append(headerLines, body...)
 	lines = append(lines, renderHairline(m.width))

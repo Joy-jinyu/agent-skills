@@ -327,10 +327,11 @@ func renderShortcutGroup(g shortcutGroup, keyColW, colW int) []string {
 	return out
 }
 
-func renderHelpColumns(leftGroups, rightGroups []shortcutGroup, note string, totalWidth, bodyHeight int) []string {
+// renderHelpColumns lays out the help body; titleRight sits right-aligned on the title row when it fits.
+func renderHelpColumns(leftGroups, rightGroups []shortcutGroup, titleRight, note string, totalWidth, bodyHeight int) []string {
 	w := innerWidth(totalWidth)
 	var content []string
-	content = append(content, padLeftLine(styleHeaderTitle.Render(T("help.title")), totalWidth))
+	content = append(content, renderHeaderRow(styleHeaderTitle.Render(T("help.title")), titleRight, totalWidth))
 	content = append(content, "")
 
 	if w < 46 {

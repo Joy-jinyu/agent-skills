@@ -129,10 +129,11 @@ func (m *model) syncLanguage() {
 	}
 }
 
-// cycleLanguage is the L key: next language, saved for the CLI and review-nag too.
-func (m *model) cycleLanguage() {
+// stepLanguage moves step languages along the L key's cycle (L is +1), saved for the CLI and review-nag too.
+func (m *model) stepLanguage(step int) {
 	m.syncLanguage()
-	next := languages[(int(currentLang.Load())+1)%len(languages)]
+	n := len(languages)
+	next := languages[((int(currentLang.Load())+step)%n+n)%n]
 	if err := m.store.SetLanguage(next.code); err != nil {
 		m.status = "✕ " + T("status.saveSettingFailed", err)
 		return
