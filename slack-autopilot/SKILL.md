@@ -22,13 +22,14 @@ Requirements: `slackctl` with imported credentials, `jq`, and Go (the draft cons
    - Otherwise use a command session that returns an ID (for example Codex's `exec_command` with `tty: true` and a short `yield_time_ms`), read new output by writing an empty string to stdin, wait at most 60 seconds per read, keep the turn running, and handle events in batches. A command process only produces events; it does not wake the model after the turn ends. If the runtime cannot keep receiving output, tell the user so and do not treat a live process as a working autopilot.
 3. On `_connected`, tell the user it is on. On `_auth_error` or a connection failure, report the actual cause.
 4. Look for an existing draft console: `tmux list-windows -a -F '#{session_name}:#{window_name}'` and `tmux list-panes -a -F '#{session_name}:#{window_name} #{pane_id} #{pane_start_command}'`, searching for a `slack-review` window or a pane running `scripts/preview.sh`. Reuse a preview found in any window, tell the user where it is, and leave it in place. Never type into an existing session's input. If there is none, this session handles drafts itself following `review-console.md`: list, revise, and send drafts in the conversation.
-5. With tmux, check whether `scripts/review-nag.sh` is running. Reuse it if so; otherwise you may run `bash <skill dir>/scripts/review-nag.sh` in the background and record its ID. It notifies when a draft appears and repeats for pending drafts at the reminder interval (default 3 minutes). The switch and interval live in the database: run `bash <skill dir>/scripts/autopilot.sh notify off|on|interval 5m` when the user asks; the script picks it up without a restart. The console's `N` / `i` keys change them too.
-6. **Renew on expiry.** When the monitor expires or the command session ends, confirm the old listener exited, then start again the same way and list what still waits for the user. If the user sends `stop` or `status`, answer that first.
-7. **Catch up after disconnects.** If `_raw` shows `no such host` / `connection closed` and no `_reconnected` follows, before renewing run `slackctl message list <DM channels active today> --limit 5` to catch up on missed DMs, and say plainly which gaps could not be checked.
+5. With tmux, check whether `scripts/review-nag.sh` is running. Reuse it if so; otherwise you may run `bash <skill dir>/scripts/review-nag.sh` in the background and record its ID. It notifies when a draft appears and repeats for pending drafts at the reminder interval (default 3 minutes). The switch and interval live in the database: run `bash <skill dir>/scripts/autopilot.sh notify off|on|interval 5m` when the user asks; the script picks it up without a restart. The console's `N` / `i` keys change them too. Every loop it also sends drafts whose auto-send countdown has ended (see "Auto-send"), whether reminders are on or off. After updating this skill, restart any open console and `review-nag.sh`: running processes keep the old binary or script.
+6. Run `bash <skill dir>/scripts/autopilot.sh autosend status` and report the auto-send state with the start reply. If it is off but rules exist, tell the user: "auto-send is off; say 'turn auto-send on' to resume". Never turn it on yourself.
+7. **Renew on expiry.** When the monitor expires or the command session ends, confirm the old listener exited, then start again the same way and list what still waits for the user. If the user sends `stop` or `status`, answer that first.
+8. **Catch up after disconnects.** If `_raw` shows `no such host` / `connection closed` and no `_reconnected` follows, before renewing run `slackctl message list <DM channels active today> --limit 5` to catch up on missed DMs, and say plainly which gaps could not be checked.
 
 ## stop
 
-Use the runtime's own stop tool to stop the listener, the reminder, and any idle watchers this session started (for example TaskStop for Claude Code's Monitor, or Ctrl-C through `write_stdin` for a Codex command session). Confirm the listener exited, keep existing tmux windows and reused reminder processes, then reply that it stopped and list open items. Ignore any old events that arrive afterwards.
+Run `bash <skill dir>/scripts/autopilot.sh autosend off` first: stopping means no new automatic posts start (a draft already being sent at that moment still finishes; rules are kept for the next `start`). Then use the runtime's own stop tool to stop the listener, the reminder, and any idle watchers this session started (for example TaskStop for Claude Code's Monitor, or Ctrl-C through `write_stdin` for a Codex command session). Confirm the listener exited, keep existing tmux windows and reused reminder processes, then reply that it stopped, say how many auto-send countdowns were cleared (the `N countdowns cleared` line `autosend off` printed; none if it printed no such line), and list open items. Ignore any old events that arrive afterwards.
 
 ## status
 
@@ -68,14 +69,31 @@ Read the context before deciding: `slackctl message list <channel> --limit 6`, w
 - Add a draft (pass the body with `--body -` and a heredoc to avoid quoting problems):
   ```bash
   bash <skill dir>/scripts/autopilot.sh draft add \
-    --to "<recipient>" --channel "<D… or C…>" --thread-ts "<empty for top level>" \
+    --to "<recipient>" --to-user "<U… of the person you answer>" \
+    --channel "<D… or C…>" --thread-ts "<empty for top level>" \
     --source "<permalink>" --topic "<topic slug>" \
     --context "<context>" --evidence "<evidence>" --body - <<'EOF'
   <the text to send, including the signature>
   EOF
   ```
-- Reuse an existing console, or handle the user's "send / skip / change it to… / check…" in this session following `review-console.md`. Only after the user approves that specific draft, run `bash <skill dir>/scripts/autopilot.sh draft send <id>` (or `scripts/send-draft.sh <id>`) to send it and mark it `sent`.
-- After adding a draft, report one line: `📝 Queued for review · <recipient> · <topic> · id=<id>`
+- Always pass `--to-user` with the Slack user ID of the person whose message you answer (the event's sender); auto-send person rules match on it.
+- Reuse an existing console, or handle the user's "send / skip / change it to… / check…" in this session following `review-console.md`. Only after the user approves that specific draft, run `bash <skill dir>/scripts/autopilot.sh draft send <id>` (or `scripts/send-draft.sh <id>`) to send it and mark it `sent`. The one exception is a draft an auto-send rule the user set matches (see below).
+- After adding a draft, report the one line `draft add` prints: `📝 Queued for review · <recipient> · <topic> · id=<id>`, or, when a rule matched, `⏱ Auto-send in <N>s · <recipient> · <topic> · id=<id>` (the user can still edit, skip, or cancel it before then).
+
+**Auto-send.** The user can choose people, conversations, or everything whose drafts send themselves after a cancellable wait (default 60 s). A person rule covers their DMs and the channel threads where they asked, because each draft records whom it answers. When the user says "auto-send for X", "auto-send this group", or "auto-send everything", run the matching command and report the resulting status; never add, widen, or re-enable a rule on your own.
+
+| User says | Command (`bash <skill dir>/scripts/autopilot.sh …`) |
+| --- | --- |
+| "auto-send for Alice" | `autosend add user <her U… ID> --label Alice` |
+| "auto-send this group / channel" | `autosend add channel <C…/G…/D… ID> --label "<name>"` |
+| "auto-send everything" | `autosend add all` |
+| "stop auto-sending for Alice / this group / everything" | `autosend remove user <U…>` / `autosend remove channel <ID>` / `autosend remove all` |
+| "pause auto-send" / "resume auto-send" | `autosend off` / `autosend on` (rules are kept) |
+| "wait 2 minutes before auto-sending" | `autosend delay 2m` (minimum 10 s). It only affects countdowns that start afterwards; to restart a running one, `autosend cancel <id>` and have the user approve the draft again |
+| "don't auto-send this one" | `autosend cancel <id>` |
+| "what auto-sends?" | `autosend status` |
+
+When the user asks to change, check, or hold a draft, run `autosend cancel <id>` first, before working on it, so the countdown cannot post the old text meanwhile. Editing a draft (`draft update` of the body, channel or thread, or `e` / `s` / `x` in the console) also cancels its countdown; it then waits for the user's send. `draft update` refuses a draft that is no longer pending ("already sent or handled, not changed"); tell the user instead of re-adding it. `review-nag.sh` and an open console send due drafts; without either, run `autosend due` yourself when a countdown ends. A draft overdue by more than 10 minutes (no sender was running) is not posted: `due` cancels its auto-send, leaves it pending, and reports it as `skipped-stale` ("Auto-send expired"); tell the user it needs their review. A `posted-unrecorded` result ("Auto-sent but not recorded") means Slack has the message but the draft could not be marked sent, and an `uncertain` result ("Send uncertain": timeout, crash, unreadable answer or no `ok` field) means it may or may not have been posted; both stay in `sending`. A `failed` result means Slack answered `ok:false` or slackctl could not start: the draft is back in Pending with auto-send cancelled and waits for the user, so tell the user to check Slack and handle it as described in `review-console.md` ("Stuck in sending"). Adding a rule or turning auto-send on prints how many existing pending drafts just started a countdown; pass that on.
 
 ### Reporting to the user
 

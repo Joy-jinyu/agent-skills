@@ -327,7 +327,7 @@ func renderShortcutGroup(g shortcutGroup, keyColW, colW int) []string {
 	return out
 }
 
-func renderHelpColumns(leftGroups, rightGroups []shortcutGroup, totalWidth, bodyHeight int) []string {
+func renderHelpColumns(leftGroups, rightGroups []shortcutGroup, note string, totalWidth, bodyHeight int) []string {
 	w := innerWidth(totalWidth)
 	var content []string
 	content = append(content, padLeftLine(styleHeaderTitle.Render("Shortcuts"), totalWidth))
@@ -380,6 +380,9 @@ func renderHelpColumns(leftGroups, rightGroups []shortcutGroup, totalWidth, body
 		}
 	}
 
+	if note != "" {
+		content = append(content, padLeftLine(styleRowMeta.Render(note), totalWidth))
+	}
 	if len(content) > bodyHeight {
 		content = content[:bodyHeight]
 	}

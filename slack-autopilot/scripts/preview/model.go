@@ -63,6 +63,8 @@ type model struct {
 	confirm      confirmKind
 	confirmTitle string
 	confirmDraft Draft
+	// confirmHeldAuto: opening the prompt stopped this draft's auto-send countdown.
+	confirmHeldAuto bool
 
 	showHelp bool
 
@@ -74,6 +76,9 @@ type model struct {
 
 	notifyOn    bool
 	notifyEvery int
+
+	autosend    autosendConfig
+	autoSending bool
 
 	watchCh <-chan struct{}
 }
@@ -116,7 +121,7 @@ func (m *model) loadPreferences() {
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(waitFSChange(m.watchCh), slowSyncTick())
+	return tea.Batch(waitFSChange(m.watchCh), m.nextTick())
 }
 
 func (m *model) reloadDrafts(resetScrollIfChanged bool) {
@@ -131,6 +136,7 @@ func (m *model) reloadDrafts(resetScrollIfChanged bool) {
 	}
 	m.all = all
 	m.syncNotifySettings()
+	m.syncAutosend()
 	m.rebuildView(resetScrollIfChanged)
 }
 
@@ -447,7 +453,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		m.reloadDrafts(false)
-		return m, slowSyncTick()
+		due := m.sendDueCmd() // sets m.autoSending; must run before m is returned
+		return m, tea.Batch(due, m.nextTick())
+
+	case autoSentMsg:
+		m.applyAutoSent(msg)
+		return m, nil
 
 	case sendResultMsg:
 		m.sending = false
@@ -537,7 +548,7 @@ func (m *model) applyEditedTempFile(msg execFinishedMsg) {
 	orig.Evidence = parsed.Evidence
 	orig.Body = parsed.Body
 	if err := m.store.UpdateDraft(orig); err != nil {
-		m.status = fmt.Sprintf("✕ Failed to save changes: %v", err)
+		m.status = fmt.Sprintf("✕ Not saved: %v", err)
 		return
 	}
 	m.status = "✓ Changes saved"
@@ -555,7 +566,8 @@ func (m model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.confirmDraft = Draft{}
 
 		latest, err := m.store.GetDraft(draft.ID)
-		if err != nil || latest.Status != "pending" {
+		skippable := kind == confirmSkip && latest.Status == "sending"
+		if err != nil || (latest.Status != "pending" && !skippable) {
 			m.status = "This draft was already handled or deleted"
 			m.reloadDrafts(true)
 			return m, nil
@@ -585,6 +597,10 @@ func (m model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.status = "Send cancelled"
 		} else {
 			m.status = "Cancelled"
+		}
+		if m.confirmHeldAuto {
+			m.status += " · auto-send stays cancelled"
+			m.reloadDrafts(false)
 		}
 		return m, nil
 	}
@@ -685,6 +701,12 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.notifyEvery = every
 		m.status = "✓ Reminder interval: " + formatInterval(every)
 		return m, nil
+	case "a":
+		m.toggleAutosendRule("user")
+		return m, nil
+	case "A":
+		m.toggleAutosendRule("channel")
+		return m, nil
 	case "pgdown", "ctrl+d":
 		m.viewport.HalfPageDown()
 		return m, nil
@@ -734,6 +756,20 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if !ok {
 			return m, nil
 		}
+		// Stop the countdown before the editor opens, even if none shows yet: review-nag.sh keeps sending meanwhile.
+		pending, _, ok := m.holdAutoSend(d)
+		if !ok {
+			return m, nil
+		}
+		if !pending {
+			latest, err := m.store.GetDraft(d.ID)
+			m.status = "Draft no longer exists, not editable"
+			if err == nil {
+				m.status = fmt.Sprintf("Draft is %s, not editable", latest.Status)
+			}
+			m.reloadDrafts(false)
+			return m, nil
+		}
 		cmd, err := editDraftCmd(d)
 		if err != nil {
 			m.status = fmt.Sprintf("✕ Failed to open editor: %v", err)
@@ -756,6 +792,14 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if d.Meta.ThreadTS != "" {
 			threadNote = fmt.Sprintf("\nThread: %s", d.Meta.ThreadTS)
 		}
+		if m.refuseSending(d, "Stuck in sending: check Slack, then x to skip if it posted, or autopilot.sh draft release "+d.ID) {
+			return m, nil
+		}
+		_, held, ok := m.holdAutoSend(d)
+		if !ok {
+			return m, nil
+		}
+		m.confirmHeldAuto = held
 		m.confirm = confirmSend
 		m.confirmDraft = d
 		m.confirmTitle = fmt.Sprintf("Send to %s\nChannel: %s%s", d.Meta.To, d.Meta.Channel, threadNote)
@@ -772,6 +816,14 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if !ok {
 			return m, nil
 		}
+		if m.refuseSending(d, "") {
+			return m, nil
+		}
+		_, held, ok := m.holdAutoSend(d)
+		if !ok {
+			return m, nil
+		}
+		m.confirmHeldAuto = held
 		m.confirm = confirmSkip
 		m.confirmDraft = d
 		m.confirmTitle = fmt.Sprintf("Skip \"%s\"?\nStatus will be set to skipped", d.ID)
@@ -874,7 +926,11 @@ func (m model) View() string {
 	if m.activeBox != boxPending {
 		mode = "Read-only history"
 	}
-	rightMeta := styleHeaderMeta.Render(mode + " · " + m.notifyLabel())
+	meta := mode + " · " + m.notifyLabel()
+	if l := m.autosendLabel(); l != "" {
+		meta += " · " + l
+	}
+	rightMeta := styleHeaderMeta.Render(meta)
 	lines = append(lines, renderHeaderRow(styleHeaderTitle.Render("Slack Review"), rightMeta, m.width))
 
 	// 2) Tabs bar
@@ -910,7 +966,7 @@ func (m model) View() string {
 		}
 
 		scrollHint := formatScrollHint(m.viewport.ScrollPercent(), m.viewport.TotalLineCount(), m.viewport.Height)
-		leftSec := styleBodySection.Render("Reply") + " " + styleBodyMetaLabel.Render(fmt.Sprintf("%d/%d%s", m.items[m.selectedIdx].Ordinal, len(m.all), scrollHint))
+		leftSec := styleBodySection.Render("Reply") + " " + styleBodyMetaLabel.Render(fmt.Sprintf("%d/%d%s%s", m.items[m.selectedIdx].Ordinal, len(m.all), scrollHint, m.autosendBodyNote(d)))
 		rightTarget := ""
 		if d.Meta.Channel != "" {
 			chKind := d.Meta.Channel
@@ -952,10 +1008,12 @@ func (m model) renderHelp(headerLines []string) string {
 			},
 		},
 		{
-			title: "Reminders",
+			title: "Reminders / auto-send",
 			entries: []shortcutEntry{
-				{key: "N", desc: "On / off"},
+				{key: "N", desc: "Reminders on / off"},
 				{key: "i", desc: "Cycle interval"},
+				{key: "a", desc: "Auto-send this person"},
+				{key: "A", desc: "Auto-send this channel"},
 			},
 		},
 	}
@@ -985,7 +1043,8 @@ func (m model) renderHelp(headerLines []string) string {
 	}
 
 	bodyHeight := max(1, m.height-len(headerLines)-2)
-	body := renderHelpColumns(leftGroups, rightGroups, m.width, bodyHeight)
+	note := "More auto-send: autopilot.sh autosend add all · autosend delay 2m"
+	body := renderHelpColumns(leftGroups, rightGroups, note, m.width, bodyHeight)
 
 	lines := append(headerLines, body...)
 	lines = append(lines, renderHairline(m.width))

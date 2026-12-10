@@ -160,8 +160,12 @@ func listLines(items []viewItem, selected int, mode groupMode, kind boxKind, two
 func renderListRow(it viewItem, selected bool, kind boxKind, twoLines bool, width int) []string {
 	d := it.Draft
 	dot := boxDot(kind, selected)
+	badge := autoSendBadge(d, time.Now())
+	if badge != "" {
+		badge = "  " + badge
+	}
 	if twoLines {
-		title := fmt.Sprintf("%d  %s", it.Ordinal, d.Meta.To)
+		title := fmt.Sprintf("%d  %s%s", it.Ordinal, d.Meta.To, badge)
 		sub := "    " + draftSubline(d)
 		if selected {
 			return []string{
@@ -174,7 +178,7 @@ func renderListRow(it viewItem, selected bool, kind boxKind, twoLines bool, widt
 			padLeftLine(styleRowMeta.Render(sub), width),
 		}
 	}
-	label := fmt.Sprintf("%d  %s · %s", it.Ordinal, d.Meta.To, d.Topic)
+	label := fmt.Sprintf("%d  %s · %s%s", it.Ordinal, d.Meta.To, d.Topic, badge)
 	if selected {
 		return []string{fillRow(styleRowSelBar.Render(fmt.Sprintf("› %s %s", dot, label)), width, colorSelBg)}
 	}

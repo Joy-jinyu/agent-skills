@@ -1,13 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -53,6 +50,8 @@ type DraftMeta struct {
 	ThreadTS string `json:"thread_ts,omitempty"`
 	Source   string `json:"source,omitempty"`
 	Created  string `json:"created,omitempty"`
+	// RecipientUser is the Slack user ID of the person this draft answers; auto-send person rules match on it.
+	RecipientUser string `json:"recipient_user,omitempty"`
 }
 
 type Draft struct {
@@ -68,6 +67,14 @@ type Draft struct {
 	UpdatedAt  string    `json:"updated_at"`
 	LegacyFile string    `json:"legacy_file,omitempty"`
 	Meta       DraftMeta `json:"meta"`
+	// AutoSendAt is UTC in autoSendLayout so it compares as a string; empty means not scheduled.
+	AutoSendAt        string `json:"auto_send_at,omitempty"`
+	AutoSendCancelled bool   `json:"auto_send_cancelled,omitempty"`
+	// ClaimedAt is when a sender claimed the draft (UTC, autoSendLayout); see stuckAfter.
+	ClaimedAt string `json:"claimed_at,omitempty"`
+	// SendingStuck is computed when the row is read, for JSON consumers such as review-nag.sh.
+	SendingStuck bool   `json:"sending_stuck,omitempty"`
+	claimToken   string // owner of the current claim; never shown
 }
 
 type boxCounts struct {
@@ -94,9 +101,10 @@ func openStore(root string) (*Store, error) {
 	// Single-connection writer safety + WAL for concurrent CLI/TUI access.
 	db.SetMaxOpenConns(1)
 
+	// busy_timeout goes first so the other pragmas also wait for a concurrent process instead of failing.
 	for _, pragma := range []string{
-		"PRAGMA journal_mode = WAL",
 		"PRAGMA busy_timeout = 5000",
+		"PRAGMA journal_mode = WAL",
 		"PRAGMA synchronous = NORMAL",
 		"PRAGMA foreign_keys = ON",
 	} {
@@ -148,12 +156,16 @@ CREATE TABLE IF NOT EXISTS app_state (
     value TEXT NOT NULL
 );
 `
-	_, err := s.db.Exec(ddl)
-	return err
+	if _, err := s.db.Exec(ddl); err != nil {
+		return err
+	}
+	return ensureAutosendSchema(s.db)
 }
 
+const timestampLayout = "2006-01-02 15:04:05"
+
 func nowTimestamp() string {
-	return time.Now().Format("2006-01-02 15:04:05")
+	return time.Now().Format(timestampLayout)
 }
 
 func nowCreatedMinute() string {
@@ -394,17 +406,25 @@ func (s *Store) AddDraft(input Draft) (Draft, error) {
 	}
 	input.Meta.ID = input.ID
 
+	cfg, err := loadAutosendConfig(tx)
+	if err != nil {
+		return Draft{}, err
+	}
+	input.AutoSendAt = cfg.nextAutoSendAt(input, time.Now())
+
 	_, err = tx.Exec(`
 		INSERT INTO drafts (
 			id, seq, topic, recipient, channel, thread_ts, source,
 			context, evidence, body, status, sent_ts, sent_at,
-			created_at, updated_at, legacy_file
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			created_at, updated_at, legacy_file,
+			recipient_user, auto_send_at, auto_send_cancelled
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		input.ID, input.Seq, input.Topic, input.Meta.To, input.Meta.Channel,
 		input.Meta.ThreadTS, input.Meta.Source, input.Context, input.Evidence,
 		input.Body, input.Status, input.SentTS, input.SentAt,
 		input.Meta.Created, input.UpdatedAt, input.LegacyFile,
+		input.Meta.RecipientUser, input.AutoSendAt, input.AutoSendCancelled,
 	)
 	if err != nil {
 		return Draft{}, err
@@ -431,13 +451,16 @@ func (s *Store) AddDraft(input Draft) (Draft, error) {
 
 func (s *Store) GetDraft(id string) (Draft, error) {
 	row := s.db.QueryRow(`
-		SELECT id, seq, topic, recipient, channel, thread_ts, source,
-		       context, evidence, body, status, sent_ts, sent_at,
-		       created_at, updated_at, legacy_file
+		SELECT `+draftColumns+`
 		FROM drafts WHERE id = ?
 	`, id)
 	return scanDraft(row)
 }
+
+const draftColumns = `id, seq, topic, recipient, channel, thread_ts, source,
+	context, evidence, body, status, sent_ts, sent_at,
+	created_at, updated_at, legacy_file,
+	recipient_user, auto_send_at, auto_send_cancelled, claimed_at, claim_token`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -449,7 +472,9 @@ func scanDraft(r rowScanner) (Draft, error) {
 		&d.ID, &d.Seq, &d.Topic, &d.Meta.To, &d.Meta.Channel, &d.Meta.ThreadTS, &d.Meta.Source,
 		&d.Context, &d.Evidence, &d.Body, &d.Status, &d.SentTS, &d.SentAt,
 		&d.Meta.Created, &d.UpdatedAt, &d.LegacyFile,
+		&d.Meta.RecipientUser, &d.AutoSendAt, &d.AutoSendCancelled, &d.ClaimedAt, &d.claimToken,
 	)
+	d.SendingStuck = sendingStuck(d, time.Now())
 	d.Meta.ID = d.ID
 	return d, err
 }
@@ -464,22 +489,23 @@ func (s *Store) ListDrafts(status string) ([]Draft, error) {
 	var err error
 	if status == "all" || status == "" {
 		rows, err = s.db.Query(`
-			SELECT id, seq, topic, recipient, channel, thread_ts, source,
-			       context, evidence, body, status, sent_ts, sent_at,
-			       created_at, updated_at, legacy_file
+			SELECT ` + draftColumns + `
 			FROM drafts
-			ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'sent' THEN 1 ELSE 2 END,
+			ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'sending' THEN 0 WHEN 'sent' THEN 1 ELSE 2 END,
 			         created_at DESC, id DESC
 		`)
 	} else {
+		where, args := "status = ?", []any{status}
+		if status == "pending" {
+			// A draft stuck in 'sending' stays in Pending so the user can check Slack, then release or skip it.
+			where, args = "status IN ('pending', 'sending')", nil
+		}
 		rows, err = s.db.Query(fmt.Sprintf(`
-			SELECT id, seq, topic, recipient, channel, thread_ts, source,
-			       context, evidence, body, status, sent_ts, sent_at,
-			       created_at, updated_at, legacy_file
+			SELECT %s
 			FROM drafts
-			WHERE status = ?
+			WHERE %s
 			ORDER BY created_at %s, seq %s, id %s
-		`, order, order, order), status)
+		`, draftColumns, where, order, order, order), args...)
 	}
 	if err != nil {
 		return nil, err
@@ -512,8 +538,8 @@ func (s *Store) Counts() (boxCounts, error) {
 			return boxCounts{}, err
 		}
 		switch status {
-		case "pending":
-			c.Pending = n
+		case "pending", "sending":
+			c.Pending += n
 		case "sent":
 			c.Sent = n
 		case "skipped":
@@ -533,12 +559,7 @@ const (
 
 // GetState reads app_state; returns "" when the key is absent.
 func (s *Store) GetState(key string) (string, error) {
-	var val string
-	err := s.db.QueryRow(`SELECT value FROM app_state WHERE key = ?`, key).Scan(&val)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	return val, err
+	return readState(s.db, key)
 }
 
 // SetState writes app_state; an empty value deletes the key.
@@ -589,13 +610,19 @@ func (s *Store) ResolvePendingSelection(drafts []Draft) (int, string, error) {
 	return 0, first, nil
 }
 
+// UpdateDraft saves edits to a pending draft; changing the body, channel or thread cancels auto-send in the
+// same statement, so an auto-sender can never post text the user has not approved.
 func (s *Store) UpdateDraft(d Draft) error {
 	res, err := s.db.Exec(`
 		UPDATE drafts
-		SET recipient = ?, channel = ?, thread_ts = ?, source = ?,
+		SET auto_send_cancelled = CASE WHEN body = ? AND channel = ? AND thread_ts = ? THEN auto_send_cancelled ELSE 1 END,
+		    auto_send_at = CASE WHEN body = ? AND channel = ? AND thread_ts = ? THEN auto_send_at ELSE '' END,
+		    recipient = ?, channel = ?, thread_ts = ?, source = ?,
 		    context = ?, evidence = ?, body = ?, updated_at = ?
-		WHERE id = ?
+		WHERE id = ? AND status = 'pending'
 	`,
+		d.Body, d.Meta.Channel, d.Meta.ThreadTS,
+		d.Body, d.Meta.Channel, d.Meta.ThreadTS,
 		d.Meta.To, d.Meta.Channel, d.Meta.ThreadTS, d.Meta.Source,
 		d.Context, d.Evidence, d.Body, nowTimestamp(), d.ID,
 	)
@@ -604,7 +631,11 @@ func (s *Store) UpdateDraft(d Draft) error {
 	}
 	affected, _ := res.RowsAffected()
 	if affected == 0 {
-		return fmt.Errorf("draft not found: %s", d.ID)
+		var status string
+		if err := s.db.QueryRow(`SELECT status FROM drafts WHERE id = ?`, d.ID).Scan(&status); err != nil {
+			return fmt.Errorf("draft not found: %s", d.ID)
+		}
+		return fmt.Errorf("draft is %s, already sent or handled, not changed: %s", status, d.ID)
 	}
 	return nil
 }
@@ -618,13 +649,18 @@ func (s *Store) MarkSkipped(id string) error {
 
 	res, err := tx.Exec(`
 		UPDATE drafts SET status = 'skipped', updated_at = ?
-		WHERE id = ? AND status = 'pending'
-	`, nowTimestamp(), id)
+		WHERE id = ? AND (status = 'pending' OR (status = 'sending' AND (claimed_at = '' OR claimed_at <= ?)))
+	`, nowTimestamp(), id, stuckCutoff(time.Now()))
 	if err != nil {
 		return err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
+		// Release the single connection before reading the draft again.
+		_ = tx.Rollback()
+		if err := s.refuseInFlight(id); err != nil {
+			return err
+		}
 		return fmt.Errorf("draft is not pending or does not exist: %s", id)
 	}
 	if _, err := tx.Exec(`DELETE FROM app_state WHERE key = 'current_draft_id' AND value = ?`, id); err != nil {
@@ -633,7 +669,9 @@ func (s *Store) MarkSkipped(id string) error {
 	return tx.Commit()
 }
 
-func (s *Store) MarkSent(id, sentTS string) error {
+// MarkSent records a post made under claim token; it fails when this sender no longer owns the claim
+// (the draft was released, skipped or re-claimed meanwhile).
+func (s *Store) MarkSent(id, token, sentTS string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -643,14 +681,14 @@ func (s *Store) MarkSent(id, sentTS string) error {
 	now := nowTimestamp()
 	res, err := tx.Exec(`
 		UPDATE drafts SET status = 'sent', sent_ts = ?, sent_at = ?, updated_at = ?
-		WHERE id = ? AND status = 'pending'
-	`, sentTS, now, now, id)
+		WHERE id = ? AND status = 'sending' AND claim_token = ?
+	`, sentTS, now, now, id, token)
 	if err != nil {
 		return err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return fmt.Errorf("draft is not pending or does not exist: %s", id)
+		return fmt.Errorf("this sender no longer owns draft %s (released, skipped or re-claimed meanwhile)", id)
 	}
 	if _, err := tx.Exec(`DELETE FROM app_state WHERE key = 'current_draft_id' AND value = ?`, id); err != nil {
 		return err
@@ -677,40 +715,19 @@ func (s *Store) SendDraft(id string) (Draft, error) {
 	if d.Status != "pending" {
 		return Draft{}, fmt.Errorf("draft %s is %s, cannot send", d.ID, d.Status)
 	}
-	if strings.TrimSpace(d.Meta.Channel) == "" {
-		return Draft{}, errors.New("draft has no channel")
-	}
-	if strings.TrimSpace(d.Body) == "" {
-		return Draft{}, errors.New("draft body is empty")
-	}
-
-	args := []string{"message", "send", d.Meta.Channel, d.Body}
-	if d.Meta.ThreadTS != "" {
-		args = append(args, "--thread-ts", d.Meta.ThreadTS)
-	}
-	// Parse stdout only: warnings on stderr would break JSON parsing, so a sent message would look failed and a retry would post it twice.
-	var stdout, stderr bytes.Buffer
-	cmd := exec.Command("slackctl", args...)
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		return Draft{}, fmt.Errorf("slackctl failed: %v: %s", err, strings.TrimSpace(strings.TrimSpace(stderr.String())+" "+strings.TrimSpace(stdout.String())))
-	}
-	out := stdout.Bytes()
-
-	var resp struct {
-		OK    bool   `json:"ok"`
-		TS    string `json:"ts"`
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(out, &resp); err != nil || !resp.OK {
-		return Draft{}, fmt.Errorf("send failed: %s", strings.TrimSpace(string(out)))
-	}
-
-	if err := s.MarkSent(d.ID, resp.TS); err != nil {
+	if err := checkSendable(d); err != nil {
 		return Draft{}, err
 	}
-	d.Status = "sent"
-	d.SentTS = resp.TS
-	d.SentAt = nowTimestamp()
-	return d, nil
+	token, err := s.claimForSend(d.ID, "", "")
+	if err != nil {
+		return Draft{}, err
+	}
+	if token == "" {
+		return Draft{}, fmt.Errorf("draft %s is already being sent or was handled", d.ID)
+	}
+	// Post the text as stored at claim time; an edit between the first read and the claim must not be lost.
+	if d, err = s.GetDraft(d.ID); err != nil {
+		return Draft{}, s.releaseFailedSend(id, token, err)
+	}
+	return s.postClaimed(d, token)
 }

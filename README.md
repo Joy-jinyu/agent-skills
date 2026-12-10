@@ -27,13 +27,15 @@ A skill can read an optional `local.md` next to its `SKILL.md` for settings that
 
 Requirements: [slackctl](https://github.com/cluas/slackctl) with imported credentials, `jq`, and Go 1.24 or later. tmux is optional and enables the preview panel, desktop reminders, forwarding, and development windows. The reminder script needs bash 4 or later; macOS ships bash 3.2, so install a newer one (for example `brew install bash`).
 
-The draft console is a terminal app built on first run by `scripts/autopilot.sh`. It stores drafts in `~/.slack-autopilot/autopilot.db` (override with `SLACK_AUTOPILOT_HOME`) and offers five themes, live search, grouping by recipient, date, conversation type, or channel, full-screen list and body views, and switchable reminders.
+The draft console is a terminal app built on first run by `scripts/autopilot.sh`. It stores drafts in `~/.slack-autopilot/autopilot.db` (override with `SLACK_AUTOPILOT_HOME`) and offers five themes, live search, grouping by recipient, date, conversation type, or channel, full-screen list and body views, and switchable reminders. Auto-send is opt-in: pick people, channels, or everything (`autopilot.sh autosend add …`, or `a` / `A` in the console) and their drafts send themselves after a cancellable wait, 60 s by default.
 
 ```sh
 bash slack-autopilot/scripts/autopilot.sh preview          # open the draft console
 bash slack-autopilot/scripts/autopilot.sh draft list       # list pending drafts
 bash slack-autopilot/scripts/autopilot.sh notify interval 5m
 ```
+
+After updating the skill, restart any open console and `review-nag.sh`: running processes keep the old binary or script.
 
 Run the tests with `cd slack-autopilot/scripts/preview && go test ./...`.
 

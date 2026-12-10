@@ -40,6 +40,8 @@ func runCLI(root string, args []string) int {
 		return runDraftCLI(root, args[1:])
 	case "notify":
 		return runNotifyCLI(root, args[1:])
+	case "autosend":
+		return runAutosendCLI(root, args[1:])
 	case "-h", "--help", "help":
 		printRootUsage()
 		return 0
@@ -70,11 +72,21 @@ Commands:
   draft current [id]    Get or set the current draft ID
   draft update [id]     Update a draft's body or metadata
   draft send [id]       Send a draft to Slack and mark it sent
-  draft skip [id]       Mark a draft as skipped
+  draft skip [id]       Mark a draft as skipped (also one stuck in sending)
+  draft release <id>    Return a draft stuck in sending to pending (only after checking Slack shows no post)
   draft watch           Stream new pending drafts (for Monitor / reminders)
   notify [status]       Show reminder on/off and interval (--json for review-nag.sh)
   notify on|off         Turn reminders on / off
-  notify interval <dur> Set reminder interval (90s, 5m or seconds; min 30 s)`)
+  notify interval <dur> Set reminder interval (90s, 5m or seconds; min 30 s)
+  autosend [status]     Show auto-send switch, delay, rules and scheduled drafts (--json)
+  autosend on|off       Turn auto-send on / off (rules are kept)
+  autosend delay <dur>  Set the wait before an auto-send (90s, 2m or seconds; min 10 s)
+  autosend add user <U…>|channel <C…|G…|D…>|all [--label <name>]
+                        Send matching drafts automatically after the delay
+  autosend remove user <U…>|channel <ID>|all
+                        Remove a rule
+  autosend cancel <id>  Stop one draft's countdown (it waits for your send again)
+  autosend due          Send drafts whose countdown has ended (--json)`)
 }
 
 func parseFlagsAnyOrder(fs *flag.FlagSet, args []string) ([]string, error) {
@@ -121,6 +133,8 @@ func runDraftCLI(root string, args []string) int {
 		return cmdDraftSend(root, rest)
 	case "skip":
 		return cmdDraftSkip(root, rest)
+	case "release":
+		return cmdDraftRelease(root, rest)
 	case "watch":
 		return cmdDraftWatch(root, rest)
 	default:
@@ -133,6 +147,7 @@ func cmdDraftAdd(root string, args []string) int {
 	fs := flag.NewFlagSet("draft add", flag.ContinueOnError)
 	homeFlag := fs.String("home", root, "autopilot data directory")
 	to := fs.String("to", "", "recipient label")
+	toUser := fs.String("to-user", "", "Slack user ID (U…) of the person this draft answers")
 	channel := fs.String("channel", "", "Slack channel ID")
 	threadTS := fs.String("thread-ts", "", "Slack thread_ts")
 	source := fs.String("source", "", "source permalink")
@@ -144,6 +159,13 @@ func cmdDraftAdd(root string, args []string) int {
 	asJSON := fs.Bool("json", false, "output JSON")
 	if _, err := parseFlagsAnyOrder(fs, args); err != nil {
 		return 2
+	}
+
+	if *toUser != "" {
+		if err := validateAutosendTarget("user", *toUser); err != nil {
+			fmt.Fprintf(os.Stderr, "--to-user: %v\n", err)
+			return 2
+		}
 	}
 
 	store, err := openStore(*homeFlag)
@@ -211,6 +233,9 @@ func cmdDraftAdd(root string, args []string) int {
 		}
 	}
 
+	if *toUser != "" {
+		draft.Meta.RecipientUser = *toUser
+	}
 	created, err := store.AddDraft(draft)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to save draft: %v\n", err)
@@ -219,6 +244,8 @@ func cmdDraftAdd(root string, args []string) int {
 
 	if *asJSON {
 		_ = json.NewEncoder(os.Stdout).Encode(created)
+	} else if left, ok := secondsUntil(created.AutoSendAt, time.Now()); ok {
+		fmt.Printf("⏱ Auto-send in %ds · %s · %s · id=%s\n", left, created.Meta.To, created.Topic, created.ID)
 	} else {
 		fmt.Printf("📝 Queued for review · %s · %s · id=%s\n", created.Meta.To, created.Topic, created.ID)
 	}
@@ -547,6 +574,33 @@ func cmdDraftSkip(root string, args []string) int {
 		return 1
 	}
 	fmt.Printf("Skipped: %s\n", id)
+	return 0
+}
+
+func cmdDraftRelease(root string, args []string) int {
+	fs := flag.NewFlagSet("draft release", flag.ContinueOnError)
+	homeFlag := fs.String("home", root, "autopilot data directory")
+	pos, err := parseFlagsAnyOrder(fs, args)
+	if err != nil {
+		return 2
+	}
+	if len(pos) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: autopilot draft release <id>")
+		return 2
+	}
+
+	store, err := openStore(*homeFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer store.Close()
+
+	if err := store.ReleaseSending(pos[0]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("Released to pending (auto-send cancelled): %s\n", pos[0])
 	return 0
 }
 

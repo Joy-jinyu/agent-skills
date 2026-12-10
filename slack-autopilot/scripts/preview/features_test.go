@@ -362,11 +362,12 @@ echo '{"ok":true,"ts":"1700000000.000100"}'
 
 func TestSendDraftFailureKeepsPending(t *testing.T) {
 	store, ds := seedStore(t)
-	fakeSlackctl(t, `echo "channel_not_found" >&2
+	// Slack answered ok:false, so the message was definitely not posted.
+	fakeSlackctl(t, `echo '{"ok":false,"error":"channel_not_found"}'
 exit 1
 `)
 	if _, err := store.SendDraft(ds[0].ID); err == nil || !strings.Contains(err.Error(), "channel_not_found") {
-		t.Fatalf("expected failure mentioning stderr, got %v", err)
+		t.Fatalf("expected failure mentioning the Slack error, got %v", err)
 	}
 	if got, _ := store.GetDraft(ds[0].ID); got.Status != "pending" {
 		t.Fatalf("failed send must keep draft pending, got %s", got.Status)
