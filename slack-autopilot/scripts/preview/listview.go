@@ -18,10 +18,9 @@ const (
 )
 
 var groupModeNames = []string{"none", "recipient", "date", "kind", "channel"}
-var groupModeLabels = []string{"No grouping", "By recipient", "By date", "By conversation", "By channel"}
 
 func (g groupMode) name() string  { return groupModeNames[g] }
-func (g groupMode) label() string { return groupModeLabels[g] }
+func (g groupMode) label() string { return T("group." + groupModeNames[g]) }
 
 func parseGroupMode(name string) groupMode {
 	for i, n := range groupModeNames {
@@ -73,19 +72,19 @@ func draftDate(d Draft) string {
 func groupKey(d Draft, mode groupMode, now time.Time) string {
 	switch mode {
 	case groupRecipient:
-		return fallback(d.Meta.To, "(unknown recipient)")
+		return fallback(d.Meta.To, T("group.unknownRecipient"))
 	case groupDate:
 		switch draftDate(d) {
 		case now.Format("2006-01-02"):
-			return "Today"
+			return T("date.today")
 		case now.AddDate(0, 0, -1).Format("2006-01-02"):
-			return "Yesterday"
+			return T("date.yesterday")
 		}
-		return "Earlier"
+		return T("date.earlier")
 	case groupKind:
-		return fallback(conversationKind(d), "(unknown type)")
+		return fallback(conversationKind(d), T("group.unknownKind"))
 	case groupChannel:
-		return fallback(d.Meta.Channel, "(no channel)")
+		return fallback(d.Meta.Channel, T("group.noChannel"))
 	}
 	return ""
 }

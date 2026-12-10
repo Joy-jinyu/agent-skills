@@ -6,12 +6,29 @@
 # $NAG_SESSION if set, otherwise the most recently active client; without tmux it falls back to a macOS notification.
 # Every loop it also sends drafts whose auto-send countdown has ended (`autopilot.sh autosend due`) and notifies each one.
 # Drafts being sent get no review reminder; once stuck in sending (5 min or more) it asks the user to check Slack instead.
+# Notification text comes from `autopilot.sh notify message` in the console language (`autopilot.sh lang`).
 set -u
 scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 declare -A last_sent
 
+# nag_text prints a notification's text: nag_text <kind> [<id> [<to>]]. It fails on an unknown kind.
+nag_text() {
+  bash "$scripts_dir/autopilot.sh" notify message "$@"
+}
+
+# notify_kind looks up the text for a kind and sends it. If the lookup fails (an older binary, a failed rebuild),
+# it still sends a plain English line, so failed / uncertain auto-send alerts are never lost.
+notify_kind() {
+  local msg
+  if ! msg="$(nag_text "$@")" || [ -z "$msg" ]; then
+    echo "$(date +%T) no notification text for: $*; sending a plain one"
+    msg="Slack draft console: ${1:-} · ${2:-} (${3:-})"
+  fi
+  notify "$msg"
+}
+
 notify() {
-  local msg="$1" tty
+  local msg="$1" tty title
   tty=""
   if [ -n "${NAG_SESSION:-}" ]; then
     tty=$(tmux list-clients -F '#{session_name} #{client_tty}' 2>/dev/null | awk -v s="$NAG_SESSION" '$1==s{print $2; exit}')
@@ -21,8 +38,9 @@ notify() {
     printf '\033]9;%s\a' "$msg" >"$tty"
     echo "$(date +%T) notified via $tty: $msg"
   else
-    # The message is an argument, never part of the script, so quotes in names cannot inject AppleScript.
-    osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Slack draft console"' -e 'end run' "$msg" 2>/dev/null
+    # The message and title are arguments, never part of the script, so quotes in names cannot inject AppleScript.
+    title="$(nag_text title 2>/dev/null)" && [ -n "$title" ] || title="Slack draft console"
+    osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title (item 2 of argv)' -e 'end run' "$msg" "$title" 2>/dev/null
     echo "$(date +%T) notified via osascript: $msg"
   fi
 }
@@ -38,11 +56,7 @@ while true; do
     while IFS=$'\t' read -r status id to; do
       [ -z "$id" ] && continue
       case "$status" in
-        sent) notify "Auto-sent Slack draft: ${id} (${to})" ;;
-        failed) notify "Auto-send failed: ${id} (${to}) — back in Pending" ;;
-        posted-unrecorded) notify "Auto-sent but not recorded: ${id} (${to}) — check Slack" ;;
-        uncertain) notify "Send uncertain: ${id} (${to}) — check Slack" ;;
-        skipped-stale) notify "Auto-send expired: ${id} (${to}) — review it" ;;
+        sent | failed | posted-unrecorded | uncertain | skipped-stale) notify_kind "$status" "$id" "$to" ;;
       esac
     done < <(printf '%s' "$due_json" | jq -r '.[] | [.status, .id, .to] | @tsv' 2>/dev/null)
   fi
@@ -67,7 +81,7 @@ while true; do
       key="stuck:${id}"
       prev="${last_sent[$key]:-0}"
       if (( prev == 0 || now - prev >= stuck_every )); then
-        notify "Check Slack: ${id} (${to}) is stuck sending"
+        notify_kind stuck "$id" "$to"
         last_sent[$key]=$now
       fi
       continue
@@ -77,9 +91,9 @@ while true; do
     prev="${last_sent[$key]:-0}"
     if (( prev == 0 || now - prev >= NAG_EVERY )); then
       if (( prev == 0 )); then
-        notify "New Slack draft to review: ${id} (${to})"
+        notify_kind new "$id" "$to"
       else
-        notify "Slack draft still waiting: ${id} (${to})"
+        notify_kind waiting "$id" "$to"
       fi
       last_sent[$key]=$now
     fi

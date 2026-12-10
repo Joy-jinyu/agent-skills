@@ -1,0 +1,231 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+	"sync/atomic"
+)
+
+const stateLanguage = "language"
+
+// language is one UI language: its code (stored in app_state), its name written in itself, and its catalog.
+type language struct {
+	code    string
+	name    string
+	catalog map[string]string
+}
+
+// languages is the L key's cycle order; the first one is the default and the fallback for missing entries.
+var languages = []language{
+	{"en", "English", catalogEn},
+	{"zh-Hans", "简体中文", catalogZhHans},
+	{"zh-Hant", "繁體中文", catalogZhHant},
+	{"ja", "日本語", catalogJa},
+	{"ko", "한국어", catalogKo},
+}
+
+// currentLang indexes languages. It is atomic because commands run off the UI goroutine.
+var currentLang atomic.Int32
+
+func languageIndex(code string) int {
+	for i, l := range languages {
+		if l.code == code {
+			return i
+		}
+	}
+	return -1
+}
+
+func languageCodes() []string {
+	out := make([]string, len(languages))
+	for i, l := range languages {
+		out[i] = l.code
+	}
+	return out
+}
+
+func currentLanguage() language { return languages[currentLang.Load()] }
+
+func setCurrentLanguage(code string) {
+	if i := languageIndex(code); i >= 0 {
+		currentLang.Store(int32(i))
+	}
+}
+
+// T formats the current language's text for key; a missing entry falls back to English, then to the key itself.
+func T(key string, args ...any) string {
+	format, ok := currentLanguage().catalog[key]
+	if !ok {
+		if format, ok = languages[0].catalog[key]; !ok {
+			format = key
+		}
+	}
+	if len(args) == 0 {
+		return format
+	}
+	return fmt.Sprintf(format, args...)
+}
+
+// secs is a compact duration such as a countdown, e.g. "42s".
+func secs(n int) string { return T("dur.secs", n) }
+
+// Language reads the saved language; unset means English, and an unknown value is reported and read as English.
+func (s *Store) Language() (string, error) {
+	v, err := s.GetState(stateLanguage)
+	if err != nil {
+		return languages[0].code, err
+	}
+	if v == "" {
+		return languages[0].code, nil
+	}
+	if languageIndex(v) < 0 {
+		return languages[0].code, fmt.Errorf("unknown saved language %q", v)
+	}
+	return v, nil
+}
+
+func (s *Store) SetLanguage(code string) error {
+	if languageIndex(code) < 0 {
+		return fmt.Errorf("unknown language %q (valid: %s)", code, strings.Join(languageCodes(), ", "))
+	}
+	return s.SetState(stateLanguage, code)
+}
+
+// applyStoredLanguage makes the saved language current and returns the read error, if any (English is used then).
+func applyStoredLanguage(store *Store) error {
+	code, err := store.Language()
+	setCurrentLanguage(code)
+	return err
+}
+
+// openCLIStore opens the store for a CLI command and switches to the saved language; a language read error is
+// only a warning, since the command itself can still run.
+func openCLIStore(root string) (*Store, error) {
+	store, err := openStore(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := applyStoredLanguage(store); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: %v; using English\n", err)
+	}
+	return store, nil
+}
+
+// syncLanguage re-reads the saved language; the CLI or another console may have changed it.
+func (m *model) syncLanguage() {
+	before := currentLang.Load()
+	if err := applyStoredLanguage(m.store); err != nil {
+		if msg := "✕ " + T("status.loadLanguageFailed", err); msg != m.langErr {
+			m.langErr, m.status = msg, msg
+		}
+		return
+	}
+	m.langErr = ""
+	if currentLang.Load() != before {
+		m.refreshViewportContent(false)
+	}
+}
+
+// cycleLanguage is the L key: next language, saved for the CLI and review-nag too.
+func (m *model) cycleLanguage() {
+	m.syncLanguage()
+	next := languages[(int(currentLang.Load())+1)%len(languages)]
+	if err := m.store.SetLanguage(next.code); err != nil {
+		m.status = "✕ " + T("status.saveSettingFailed", err)
+		return
+	}
+	setCurrentLanguage(next.code)
+	m.status = "✓ " + T("status.language", next.name)
+	m.refreshViewportContent(false)
+}
+
+func runLangCLI(root string, args []string) int {
+	fs := flag.NewFlagSet("lang", flag.ContinueOnError)
+	homeFlag := fs.String("home", root, "autopilot data directory")
+	jsonFlag := fs.Bool("json", false, "output JSON")
+	pos, err := parseFlagsAnyOrder(fs, args)
+	if err != nil {
+		return 2
+	}
+	if len(pos) > 1 {
+		fmt.Fprintln(os.Stderr, "usage: autopilot lang [<code>] [--json]")
+		return 2
+	}
+	if len(pos) == 1 && languageIndex(pos[0]) < 0 {
+		fmt.Fprintf(os.Stderr, "unknown language %q (valid: %s)\n", pos[0], strings.Join(languageCodes(), ", "))
+		return 2
+	}
+	store, err := openCLIStore(*homeFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer store.Close()
+	if len(pos) == 1 {
+		if err := store.SetLanguage(pos[0]); err != nil {
+			fmt.Fprintf(os.Stderr, "save failed: %v\n", err)
+			return 1
+		}
+		setCurrentLanguage(pos[0])
+	}
+	cur := currentLanguage()
+	if *jsonFlag {
+		out, _ := json.Marshal(map[string]any{"language": cur.code, "choices": languageCodes()})
+		fmt.Println(string(out))
+		return 0
+	}
+	fmt.Println(T("cli.lang.current", cur.name, cur.code))
+	choices := make([]string, len(languages))
+	for i, l := range languages {
+		choices[i] = l.code + " " + l.name
+	}
+	fmt.Println(T("cli.lang.choices", strings.Join(choices, " · ")))
+	return 0
+}
+
+// nagKinds are the review-nag.sh notifications; the auto-send ones are named after the `autosend due` statuses.
+var nagKinds = []string{"title", autoSendSent, autoSendFail, autoSendUnrecorded, autoSendUncertain, autoSendStale, "stuck", "new", "waiting"}
+
+// runNotifyMessage prints one review-nag.sh notification in the saved language. Its arguments are positional and
+// never parsed as flags, so a recipient name starting with "-" is safe. A store that cannot be read still gets text.
+func runNotifyMessage(root string, args []string) int {
+	if len(args) == 0 || !isNagKind(args[0]) || (args[0] != "title" && len(args) < 2) || len(args) > 3 {
+		fmt.Fprintf(os.Stderr, "usage: autopilot notify message <kind> [<id> [<to>]] (kinds: %s)\n", strings.Join(nagKinds, ", "))
+		return 2
+	}
+	if store, err := openStore(root); err == nil {
+		_ = applyStoredLanguage(store)
+		store.Close()
+	}
+	if args[0] == "title" {
+		fmt.Println(T("nag.title"))
+		return 0
+	}
+	to := ""
+	if len(args) == 3 {
+		to = args[2]
+	}
+	fmt.Println(T("nag."+args[0], args[1], to))
+	return 0
+}
+
+func isNagKind(kind string) bool {
+	for _, k := range nagKinds {
+		if k == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// statusWord is a draft status as the user reads it, in the current language.
+func statusWord(status string) string {
+	switch status {
+	case "pending", "sent", "skipped", "sending":
+		return T("box." + status)
+	}
+	return status
+}

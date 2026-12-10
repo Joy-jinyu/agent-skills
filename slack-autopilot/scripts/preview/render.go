@@ -144,11 +144,11 @@ func draftSubline(d Draft) string {
 func conversationKind(d Draft) string {
 	switch {
 	case d.Meta.ThreadTS != "":
-		return "Thread"
+		return T("kind.thread")
 	case strings.HasPrefix(d.Meta.Channel, "D"):
-		return "DM"
+		return T("kind.dm")
 	case d.Meta.Channel != "":
-		return "Channel"
+		return T("kind.channel")
 	}
 	return ""
 }
@@ -175,7 +175,7 @@ func shortTime(d Draft) string {
 
 func formatDraftBody(body string, totalWidth int) string {
 	if strings.TrimSpace(body) == "" {
-		return padLeftLine(styleRowMeta.Render("No reply body"), totalWidth)
+		return padLeftLine(styleRowMeta.Render(T("body.empty")), totalWidth)
 	}
 	w := innerWidth(totalWidth)
 	if w < 10 {
@@ -330,7 +330,7 @@ func renderShortcutGroup(g shortcutGroup, keyColW, colW int) []string {
 func renderHelpColumns(leftGroups, rightGroups []shortcutGroup, note string, totalWidth, bodyHeight int) []string {
 	w := innerWidth(totalWidth)
 	var content []string
-	content = append(content, padLeftLine(styleHeaderTitle.Render("Shortcuts"), totalWidth))
+	content = append(content, padLeftLine(styleHeaderTitle.Render(T("help.title")), totalWidth))
 	content = append(content, "")
 
 	if w < 46 {

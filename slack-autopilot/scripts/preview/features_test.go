@@ -225,7 +225,7 @@ func TestThemeCyclesAndPersists(t *testing.T) {
 		if got, _ := store.GetState(stateTheme); got != want.Name {
 			t.Fatalf("press %d: saved theme %q, want %q", i, got, want.Name)
 		}
-		if view := screen(t, m, 60, 24); !strings.Contains(view, "Theme: "+want.Label) {
+		if view := screen(t, m, 60, 24); !strings.Contains(view, "Theme: "+themeLabel(want)) {
 			t.Fatalf("theme switch not reported:\n%s", view)
 		}
 	}

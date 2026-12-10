@@ -79,6 +79,8 @@ type model struct {
 
 	autosend    autosendConfig
 	autoSending bool
+	dmLookup    string // draft ID whose DM partner lookup is in flight
+	langErr     string // last language load error, shown once
 
 	watchCh <-chan struct{}
 }
@@ -113,9 +115,10 @@ func (m *model) loadPreferences() {
 	m.group = parseGroupMode(groupName)
 	on, every, nerr := m.store.NotifySettings()
 	m.notifyOn, m.notifyEvery = on, every
-	for _, e := range []error{err, gerr, nerr} {
+	lerr := applyStoredLanguage(m.store)
+	for _, e := range []error{err, gerr, nerr, lerr} {
 		if e != nil {
-			m.status = fmt.Sprintf("✕ Failed to load UI settings: %v", e)
+			m.status = "✕ " + T("status.loadSettingsFailed", e)
 		}
 	}
 }
@@ -131,10 +134,11 @@ func (m *model) reloadDrafts(resetScrollIfChanged bool) {
 
 	all, err := m.store.ListDrafts(m.activeBox.statusStr())
 	if err != nil {
-		m.status = fmt.Sprintf("✕ Failed to load drafts: %v", err)
+		m.status = "✕ " + T("status.loadDraftsFailed", err)
 		return
 	}
 	m.all = all
+	m.syncLanguage()
 	m.syncNotifySettings()
 	m.syncAutosend()
 	m.rebuildView(resetScrollIfChanged)
@@ -144,7 +148,7 @@ func (m *model) reloadDrafts(resetScrollIfChanged bool) {
 func (m *model) syncNotifySettings() bool {
 	on, every, err := m.store.NotifySettings()
 	if err != nil {
-		m.status = fmt.Sprintf("✕ Failed to load reminder settings: %v", err)
+		m.status = "✕ " + T("status.loadRemindersFailed", err)
 		return false
 	}
 	m.notifyOn, m.notifyEvery = on, every
@@ -168,7 +172,7 @@ func (m *model) rebuildView(resetScrollIfChanged bool) {
 		var selErr error
 		idx, id, selErr = m.store.ResolvePendingSelection(drafts)
 		if selErr != nil && m.status == "" {
-			m.status = fmt.Sprintf("✕ Failed to update selected draft: %v", selErr)
+			m.status = "✕ " + T("status.updateSelectionFailed", selErr)
 		}
 	default:
 		idx, id = resolveHistorySelection(drafts, prevID)
@@ -198,7 +202,7 @@ func (m *model) searchSelection(drafts []Draft, prevID string) (int, string) {
 	}
 	cur, err := m.store.GetCurrentID()
 	if err != nil {
-		m.status = fmt.Sprintf("✕ Failed to read current draft: %v", err)
+		m.status = "✕ " + T("status.readCurrentFailed", err)
 	}
 	for _, want := range []string{prevID, cur} {
 		for i, d := range drafts {
@@ -289,14 +293,14 @@ func (m model) listBlock() []string {
 		return nil
 	}
 	if len(m.drafts) == 0 {
-		title := fmt.Sprintf("○ No %s drafts", strings.ToLower(m.activeBox.label()))
-		hint := "  New drafts show up here once written to SQLite"
+		title := "○ " + T("list.empty."+m.activeBox.statusStr())
+		hint := "  " + T("list.emptyHint")
 		switch {
 		case m.query != "":
-			title = fmt.Sprintf("○ No %s drafts match \"%s\"", strings.ToLower(m.activeBox.label()), m.query)
-			hint = "  Esc to clear search"
+			title = "○ " + T("list.noMatch."+m.activeBox.statusStr(), m.query)
+			hint = "  " + T("list.clearSearchHint")
 		case m.activeBox != boxPending:
-			hint = "  Tab / ←→ to go back to Pending"
+			hint = "  " + T("list.backToPendingHint")
 		}
 		return m.padListFull([]string{
 			padLeftLine(styleRowMeta.Render(title), m.width),
@@ -320,33 +324,33 @@ func (m model) padListFull(block []string) []string {
 func (m model) shortcutItems() []shortcutItem {
 	if m.showHelp {
 		return []shortcutItem{
-			{key: "? / esc", desc: "back"},
-			{key: "q", desc: "quit"},
+			{key: "? / esc", desc: T("key.back")},
+			{key: "q", desc: T("key.quit")},
 		}
 	}
 	if m.activeBox == boxPending {
 		return []shortcutItem{
-			{key: "?", desc: "help"},
-			{key: "↑↓/jk", desc: "move"},
-			{key: "s", desc: "send"},
-			{key: "e", desc: "edit"},
-			{key: "x", desc: "skip"},
-			{key: "/", desc: "search"},
-			{key: "m", desc: "group"},
-			{key: "z", desc: "zoom"},
-			{key: "tab", desc: "status"},
-			{key: "q", desc: "quit"},
+			{key: "?", desc: T("key.help")},
+			{key: "↑↓/jk", desc: T("key.move")},
+			{key: "s", desc: T("key.send")},
+			{key: "e", desc: T("key.edit")},
+			{key: "x", desc: T("key.skip")},
+			{key: "/", desc: T("key.search")},
+			{key: "m", desc: T("key.group")},
+			{key: "z", desc: T("key.zoom")},
+			{key: "tab", desc: T("key.status")},
+			{key: "q", desc: T("key.quit")},
 		}
 	}
 	return []shortcutItem{
-		{key: "?", desc: "help"},
-		{key: "tab", desc: "status"},
-		{key: "↑↓/jk", desc: "move"},
-		{key: "/", desc: "search"},
-		{key: "m", desc: "group"},
-		{key: "z", desc: "zoom"},
-		{key: "o", desc: "source"},
-		{key: "q", desc: "quit"},
+		{key: "?", desc: T("key.help")},
+		{key: "tab", desc: T("key.status")},
+		{key: "↑↓/jk", desc: T("key.move")},
+		{key: "/", desc: T("key.search")},
+		{key: "m", desc: T("key.group")},
+		{key: "z", desc: T("key.zoom")},
+		{key: "o", desc: T("key.source")},
+		{key: "q", desc: T("key.quit")},
 	}
 }
 
@@ -402,7 +406,7 @@ func (m *model) selectIndex(idx int) {
 	target := m.drafts[idx]
 	if m.activeBox == boxPending {
 		if err := m.store.SetCurrentID(target.ID); err != nil {
-			m.status = fmt.Sprintf("✕ Failed to update current draft: %v", err)
+			m.status = "✕ " + T("status.updateCurrentFailed", err)
 			return
 		}
 	}
@@ -460,10 +464,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applyAutoSent(msg)
 		return m, nil
 
+	case dmPartnerMsg:
+		m.applyDMPartner(msg)
+		return m, nil
+
 	case sendResultMsg:
 		m.sending = false
 		if msg.err == nil {
-			m.status = fmt.Sprintf("✓ Sent to %s", msg.to)
+			m.status = "✓ " + T("status.sentTo", msg.to)
 		} else {
 			m.status = fmt.Sprintf("✕ %s", msg.err.Error())
 		}
@@ -472,9 +480,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case openURLResultMsg:
 		if msg.err != nil {
-			m.status = fmt.Sprintf("✕ Failed to open source message: %v", msg.err)
+			m.status = "✕ " + T("status.openSourceFailed", msg.err)
 		} else {
-			m.status = "✓ Opened source message in browser"
+			m.status = "✓ " + T("status.openedSource")
 		}
 		return m, nil
 
@@ -485,13 +493,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.action {
 		case "edit":
 			if msg.err != nil {
-				m.status = fmt.Sprintf("✕ Editor exited with error: %v", msg.err)
+				m.status = "✕ " + T("status.editorFailed", msg.err)
 			} else {
 				m.applyEditedTempFile(msg)
 			}
 		case "view":
 			if msg.err != nil {
-				m.status = fmt.Sprintf("✕ Full-text viewer failed: %v", msg.err)
+				m.status = "✕ " + T("status.viewerFailed", msg.err)
 			}
 		}
 		m.reloadDrafts(false)
@@ -516,17 +524,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *model) applyEditedTempFile(msg execFinishedMsg) {
 	raw, err := os.ReadFile(msg.tempFile)
 	if err != nil {
-		m.status = fmt.Sprintf("✕ Failed to read back edited file: %v", err)
+		m.status = "✕ " + T("status.readEditedFailed", err)
 		return
 	}
 	orig, err := m.store.GetDraft(msg.draftID)
 	if err != nil {
-		m.status = fmt.Sprintf("✕ Draft no longer exists: %s", msg.draftID)
+		m.status = "✕ " + T("status.draftGone", msg.draftID)
 		return
 	}
 	parsed := parseMarkdownDraft("", orig.Status, time.Now(), string(raw))
 	if parsed.Body == "" {
-		m.status = "✕ The \"## Draft\" section cannot be empty; not saved"
+		m.status = "✕ " + T("status.emptyDraftSection")
 		return
 	}
 	if parsed.Meta.To == orig.Meta.To &&
@@ -536,7 +544,7 @@ func (m *model) applyEditedTempFile(msg execFinishedMsg) {
 		parsed.Context == orig.Context &&
 		parsed.Evidence == orig.Evidence &&
 		parsed.Body == orig.Body {
-		m.status = "No changes"
+		m.status = T("status.noChanges")
 		return
 	}
 
@@ -548,10 +556,10 @@ func (m *model) applyEditedTempFile(msg execFinishedMsg) {
 	orig.Evidence = parsed.Evidence
 	orig.Body = parsed.Body
 	if err := m.store.UpdateDraft(orig); err != nil {
-		m.status = fmt.Sprintf("✕ Not saved: %v", err)
+		m.status = "✕ " + T("status.notSaved", err)
 		return
 	}
-	m.status = "✓ Changes saved"
+	m.status = "✓ " + T("status.changesSaved")
 }
 
 func (m model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -568,7 +576,7 @@ func (m model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		latest, err := m.store.GetDraft(draft.ID)
 		skippable := kind == confirmSkip && latest.Status == "sending"
 		if err != nil || (latest.Status != "pending" && !skippable) {
-			m.status = "This draft was already handled or deleted"
+			m.status = T("status.alreadyHandled")
 			m.reloadDrafts(true)
 			return m, nil
 		}
@@ -576,13 +584,13 @@ func (m model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch kind {
 		case confirmSend:
 			m.sending = true
-			m.status = fmt.Sprintf("⏳ Sending to %s…", latest.Meta.To)
+			m.status = "⏳ " + T("status.sendingTo", latest.Meta.To)
 			return m, sendDraftCmd(m.store, latest)
 		case confirmSkip:
 			if err := m.store.MarkSkipped(latest.ID); err != nil {
-				m.status = fmt.Sprintf("✕ Skip failed: %v", err)
+				m.status = "✕ " + T("status.skipFailed", err)
 			} else {
-				m.status = fmt.Sprintf("✓ Skipped: %s", latest.ID)
+				m.status = "✓ " + T("status.skipped", latest.ID)
 			}
 			m.reloadDrafts(true)
 			return m, nil
@@ -594,12 +602,12 @@ func (m model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.confirmTitle = ""
 		m.confirmDraft = Draft{}
 		if kind == confirmSend {
-			m.status = "Send cancelled"
+			m.status = T("status.sendCancelled")
 		} else {
-			m.status = "Cancelled"
+			m.status = T("status.cancelled")
 		}
 		if m.confirmHeldAuto {
-			m.status += " · auto-send stays cancelled"
+			m.status += " · " + T("status.autoSendStaysCancelled")
 			m.reloadDrafts(false)
 		}
 		return m, nil
@@ -645,7 +653,7 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		m.status = fmt.Sprintf("#%d is not in the current list", ordinal)
+		m.status = T("status.notInList", ordinal)
 		return m, nil
 	case "/":
 		m.searching = true
@@ -662,13 +670,13 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "m":
 		m.group = (m.group + 1) % groupModeCount
-		m.saveState(stateGroupMode, m.group.name(), "Group: "+m.group.label())
+		m.saveState(stateGroupMode, m.group.name(), T("status.group", m.group.label()))
 		m.rebuildView(false)
 		return m, nil
 	case "T":
 		m.themeIdx = (m.themeIdx + 1) % len(themes)
 		applyTheme(themes[m.themeIdx])
-		m.saveState(stateTheme, themes[m.themeIdx].Name, "Theme: "+themes[m.themeIdx].Label)
+		m.saveState(stateTheme, themes[m.themeIdx].Name, T("status.theme", themeLabel(themes[m.themeIdx])))
 		m.refreshViewportContent(false)
 		return m, nil
 	case "z":
@@ -680,13 +688,13 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		on := !m.notifyOn
 		if err := m.store.SetNotifyEnabled(on); err != nil {
-			m.status = fmt.Sprintf("✕ Failed to save reminder setting: %v", err)
+			m.status = "✕ " + T("status.saveReminderFailed", err)
 			return m, nil
 		}
 		m.notifyOn = on
-		m.status = "✓ Reminders off"
+		m.status = "✓ " + T("status.remindersOff")
 		if on {
-			m.status = "✓ Reminders on · every " + formatInterval(m.notifyEvery)
+			m.status = "✓ " + T("status.remindersOn", formatInterval(m.notifyEvery))
 		}
 		return m, nil
 	case "i":
@@ -695,17 +703,18 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		every := nextNotifyPreset(m.notifyEvery)
 		if err := m.store.SetNotifyEvery(every); err != nil {
-			m.status = fmt.Sprintf("✕ Failed to save reminder interval: %v", err)
+			m.status = "✕ " + T("status.saveIntervalFailed", err)
 			return m, nil
 		}
 		m.notifyEvery = every
-		m.status = "✓ Reminder interval: " + formatInterval(every)
+		m.status = "✓ " + T("status.interval", formatInterval(every))
 		return m, nil
 	case "a":
-		m.toggleAutosendRule("user")
-		return m, nil
+		return m, m.toggleAutosendRule("user")
 	case "A":
-		m.toggleAutosendRule("channel")
+		return m, m.toggleAutosendRule("channel")
+	case "L":
+		m.cycleLanguage()
 		return m, nil
 	case "pgdown", "ctrl+d":
 		m.viewport.HalfPageDown()
@@ -743,13 +752,13 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		cmd, err := viewFullCmd(d)
 		if err != nil {
-			m.status = fmt.Sprintf("✕ Failed to open full text: %v", err)
+			m.status = "✕ " + T("status.openFullTextFailed", err)
 			return m, nil
 		}
 		return m, cmd
 	case "e":
 		if m.activeBox != boxPending {
-			m.status = "History is read-only; press Tab to go back to Pending to edit"
+			m.status = T("status.readOnlyEdit")
 			return m, nil
 		}
 		d, ok := m.currentDraft()
@@ -763,22 +772,22 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if !pending {
 			latest, err := m.store.GetDraft(d.ID)
-			m.status = "Draft no longer exists, not editable"
+			m.status = T("status.goneNotEditable")
 			if err == nil {
-				m.status = fmt.Sprintf("Draft is %s, not editable", latest.Status)
+				m.status = T("status.notEditable", statusWord(latest.Status))
 			}
 			m.reloadDrafts(false)
 			return m, nil
 		}
 		cmd, err := editDraftCmd(d)
 		if err != nil {
-			m.status = fmt.Sprintf("✕ Failed to open editor: %v", err)
+			m.status = "✕ " + T("status.openEditorFailed", err)
 			return m, nil
 		}
 		return m, cmd
 	case "s":
 		if m.activeBox != boxPending {
-			m.status = "History is read-only; press Tab to go back to Pending to send"
+			m.status = T("status.readOnlySend")
 			return m, nil
 		}
 		if m.sending {
@@ -790,9 +799,9 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		threadNote := ""
 		if d.Meta.ThreadTS != "" {
-			threadNote = fmt.Sprintf("\nThread: %s", d.Meta.ThreadTS)
+			threadNote = "\n" + T("confirm.thread", d.Meta.ThreadTS)
 		}
-		if m.refuseSending(d, "Stuck in sending: check Slack, then x to skip if it posted, or autopilot.sh draft release "+d.ID) {
+		if m.refuseSending(d, T("status.stuckHint", d.ID)) {
 			return m, nil
 		}
 		_, held, ok := m.holdAutoSend(d)
@@ -802,11 +811,11 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.confirmHeldAuto = held
 		m.confirm = confirmSend
 		m.confirmDraft = d
-		m.confirmTitle = fmt.Sprintf("Send to %s\nChannel: %s%s", d.Meta.To, d.Meta.Channel, threadNote)
+		m.confirmTitle = T("confirm.sendTo", d.Meta.To) + "\n" + T("confirm.channel", d.Meta.Channel) + threadNote
 		return m, nil
 	case "x":
 		if m.activeBox != boxPending {
-			m.status = "History is read-only; press Tab to go back to Pending to skip"
+			m.status = T("status.readOnlySkip")
 			return m, nil
 		}
 		if m.sending {
@@ -826,7 +835,7 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.confirmHeldAuto = held
 		m.confirm = confirmSkip
 		m.confirmDraft = d
-		m.confirmTitle = fmt.Sprintf("Skip \"%s\"?\nStatus will be set to skipped", d.ID)
+		m.confirmTitle = T("confirm.skip", d.ID) + "\n" + T("confirm.skipNote")
 		return m, nil
 	case "o":
 		d, ok := m.currentDraft()
@@ -834,7 +843,7 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if !strings.HasPrefix(d.Meta.Source, "http") {
-			m.status = "This draft has no source message link"
+			m.status = T("status.noSourceLink")
 			return m, nil
 		}
 		return m, openURLCmd(d.Meta.Source)
@@ -851,7 +860,7 @@ func (m *model) setLayout(l layoutMode) {
 // saveState saves a UI setting and echoes it in the status line; save failures are reported as-is.
 func (m *model) saveState(key, value, okMsg string) {
 	if err := m.store.SetState(key, value); err != nil {
-		m.status = fmt.Sprintf("✕ Failed to save setting: %v", err)
+		m.status = "✕ " + T("status.saveSettingFailed", err)
 		return
 	}
 	m.status = "✓ " + okMsg
@@ -893,19 +902,19 @@ func (m model) handleSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m model) notifyLabel() string {
 	if !m.notifyOn {
-		return "Reminders off"
+		return T("header.remindersOff")
 	}
-	return "Reminders " + formatInterval(m.notifyEvery)
+	return T("header.reminders", formatInterval(m.notifyEvery))
 }
 
 func (m model) footerStatus() string {
 	switch {
 	case m.searching:
-		return fmt.Sprintf("/ %s▏ · %d found · Enter apply · Esc clear", m.query, len(m.drafts))
+		return T("footer.searching", m.query, len(m.drafts))
 	case m.status != "":
 		return m.status
 	case m.query != "":
-		return fmt.Sprintf("Search \"%s\" · %d found · / edit · Esc clear", m.query, len(m.drafts))
+		return T("footer.search", m.query, len(m.drafts))
 	}
 	return ""
 }
@@ -913,7 +922,7 @@ func (m model) footerStatus() string {
 func (m model) View() string {
 	// Header, footer, list and body need at least 10 rows; shorter terminals get a one-line hint.
 	if m.height < 10 {
-		return padLeftLine(styleHeaderTitle.Render("Slack Review")+" "+styleHeaderMeta.Render("· v body · q quit"), m.width)
+		return padLeftLine(styleHeaderTitle.Render(T("header.title"))+" "+styleHeaderMeta.Render(T("header.tooShort")), m.width)
 	}
 	if m.confirm != confirmNone {
 		return m.renderConfirm()
@@ -922,16 +931,16 @@ func (m model) View() string {
 	var lines []string
 
 	// 1) Top header + right metadata
-	mode := "Live"
+	mode := T("header.live")
 	if m.activeBox != boxPending {
-		mode = "Read-only history"
+		mode = T("header.history")
 	}
 	meta := mode + " · " + m.notifyLabel()
 	if l := m.autosendLabel(); l != "" {
 		meta += " · " + l
 	}
 	rightMeta := styleHeaderMeta.Render(meta)
-	lines = append(lines, renderHeaderRow(styleHeaderTitle.Render("Slack Review"), rightMeta, m.width))
+	lines = append(lines, renderHeaderRow(styleHeaderTitle.Render(T("header.title")), rightMeta, m.width))
 
 	// 2) Tabs bar
 	var viewMeta []string
@@ -940,9 +949,9 @@ func (m model) View() string {
 	}
 	switch m.layout {
 	case layoutListFull:
-		viewMeta = append(viewMeta, "Full list")
+		viewMeta = append(viewMeta, T("header.fullList"))
 	case layoutBodyFull:
-		viewMeta = append(viewMeta, "Full body")
+		viewMeta = append(viewMeta, T("header.fullBody"))
 	}
 	lines = append(lines, renderTabs(m.activeBox, m.counts, strings.Join(viewMeta, " · "), m.width))
 
@@ -966,12 +975,12 @@ func (m model) View() string {
 		}
 
 		scrollHint := formatScrollHint(m.viewport.ScrollPercent(), m.viewport.TotalLineCount(), m.viewport.Height)
-		leftSec := styleBodySection.Render("Reply") + " " + styleBodyMetaLabel.Render(fmt.Sprintf("%d/%d%s%s", m.items[m.selectedIdx].Ordinal, len(m.all), scrollHint, m.autosendBodyNote(d)))
+		leftSec := styleBodySection.Render(T("body.reply")) + " " + styleBodyMetaLabel.Render(fmt.Sprintf("%d/%d%s%s", m.items[m.selectedIdx].Ordinal, len(m.all), scrollHint, m.autosendBodyNote(d)))
 		rightTarget := ""
 		if d.Meta.Channel != "" {
 			chKind := d.Meta.Channel
 			if d.Meta.ThreadTS != "" {
-				chKind += " · thread"
+				chKind += " · " + T("body.thread")
 			}
 			rightTarget = styleBodyMetaValue.Render(chKind)
 		}
@@ -992,58 +1001,9 @@ func (m model) View() string {
 }
 
 func (m model) renderHelp(headerLines []string) string {
-	leftGroups := []shortcutGroup{
-		{
-			title: "Navigation",
-			entries: []shortcutEntry{
-				{key: "↑ / k / p", desc: "Previous"},
-				{key: "↓ / j / n", desc: "Next"},
-				{key: "1–9", desc: "Jump to #N"},
-				{key: "tab / ←→", desc: "Switch status tab"},
-				{key: "pgup / ^u", desc: "Page up"},
-				{key: "pgdn / ^d", desc: "Page down"},
-				{key: "J / K", desc: "Scroll one line"},
-				{key: "g / G", desc: "Body top / bottom"},
-				{key: "q / ^c", desc: "Quit"},
-			},
-		},
-		{
-			title: "Reminders / auto-send",
-			entries: []shortcutEntry{
-				{key: "N", desc: "Reminders on / off"},
-				{key: "i", desc: "Cycle interval"},
-				{key: "a", desc: "Auto-send this person"},
-				{key: "A", desc: "Auto-send this channel"},
-			},
-		},
-	}
-	rightGroups := []shortcutGroup{
-		{
-			title: "Draft actions",
-			entries: []shortcutEntry{
-				{key: "s", desc: "Send current draft"},
-				{key: "x", desc: "Skip (mark skipped)"},
-				{key: "e", desc: "Edit in editor"},
-				{key: "V", desc: "View full text in bat"},
-				{key: "o", desc: "Open source message"},
-			},
-		},
-		{
-			title: "View",
-			entries: []shortcutEntry{
-				{key: "/", desc: "Search (Esc clears)"},
-				{key: "m", desc: "Cycle grouping"},
-				{key: "z", desc: "Cycle layout"},
-				{key: "v", desc: "Toggle full body"},
-				{key: "T", desc: "Cycle theme"},
-				{key: "r", desc: "Refresh"},
-				{key: "?", desc: "Toggle shortcuts"},
-			},
-		},
-	}
-
+	leftGroups, rightGroups := helpGroups()
 	bodyHeight := max(1, m.height-len(headerLines)-2)
-	note := "More auto-send: autopilot.sh autosend add all · autosend delay 2m"
+	note := T("help.note")
 	body := renderHelpColumns(leftGroups, rightGroups, note, m.width, bodyHeight)
 
 	lines := append(headerLines, body...)
@@ -1055,11 +1015,11 @@ func (m model) renderHelp(headerLines []string) string {
 func (m model) renderConfirm() string {
 	boxW := min(max(24, m.width-4), 56)
 	content := strings.Join([]string{
-		styleConfirmHead.Render("Confirm"),
+		styleConfirmHead.Render(T("confirm.title")),
 		"",
 		styleRowTitle.Render(m.confirmTitle),
 		"",
-		styleKeyName.Render("y") + " " + styleKeyDesc.Render("confirm") + styleKeySep.Render(" · ") + styleKeyDesc.Render("any other key cancels"),
+		styleKeyName.Render("y") + " " + styleKeyDesc.Render(T("confirm.yes")) + styleKeySep.Render(" · ") + styleKeyDesc.Render(T("confirm.otherKey")),
 	}, "\n")
 	box := styleConfirmBox.Width(boxW).Render(content)
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)

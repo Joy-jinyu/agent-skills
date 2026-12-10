@@ -33,14 +33,7 @@ func (b boxKind) statusStr() string {
 }
 
 func (b boxKind) label() string {
-	switch b {
-	case boxSent:
-		return "Sent"
-	case boxSkipped:
-		return "Skipped"
-	default:
-		return "Pending"
-	}
+	return T("box." + b.statusStr())
 }
 
 type DraftMeta struct {

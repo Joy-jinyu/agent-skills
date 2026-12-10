@@ -77,8 +77,13 @@ func sendingStuck(d Draft, now time.Time) bool {
 }
 
 func stillSendingError(d Draft, now time.Time) error {
+	return fmt.Errorf("still sending (claimed %ds ago); wait", claimAge(d, now))
+}
+
+// claimAge is how many seconds ago a 'sending' draft was claimed.
+func claimAge(d Draft, now time.Time) int {
 	t, _ := time.Parse(autoSendLayout, d.ClaimedAt)
-	return fmt.Errorf("still sending (claimed %ds ago); wait", int(now.Sub(t).Seconds()))
+	return int(now.Sub(t).Seconds())
 }
 
 // refuseInFlight returns the "still sending" error for a draft a sender may still be posting, else nil.

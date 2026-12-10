@@ -4,7 +4,6 @@ import "github.com/charmbracelet/lipgloss"
 
 type palette struct {
 	Name     string
-	Label    string
 	Primary  string
 	Second   string
 	Muted    string
@@ -26,12 +25,15 @@ type palette struct {
 
 // themes are cycled by the T key in this order.
 var themes = []palette{
-	{Name: "dark", Label: "Dark", Primary: "#E6EDF3", Second: "#9CA3AF", Muted: "#6E7681", Rule: "#30363D", Blue: "#58A6FF", Green: "#3FB950", Amber: "#D29922", Red: "#F85149", PillBg: "#30363D", SelBg: "#224B7A", SelFg: "#FFFFFF", SelSub: "#1A3554", SelSubFg: "#B9D6F2", CodeBg: "#262B36", CodeFg: "#E5C07B", Bracket: "#79C0FF", KeyName: "#C9D1D9"},
-	{Name: "light", Label: "Light", Primary: "#1F2328", Second: "#59636E", Muted: "#818B98", Rule: "#D1D9E0", Blue: "#0969DA", Green: "#1A7F37", Amber: "#9A6700", Red: "#D1242F", PillBg: "#EAEEF2", SelBg: "#B6E3FF", SelFg: "#0A3069", SelSub: "#DDF4FF", SelSubFg: "#0550AE", CodeBg: "#EFF1F3", CodeFg: "#953800", Bracket: "#0550AE", KeyName: "#393F46"},
-	{Name: "high-contrast", Label: "High contrast", Primary: "#FFFFFF", Second: "#D0D0D0", Muted: "#A0A0A0", Rule: "#7A7A7A", Blue: "#71B7FF", Green: "#26CD4D", Amber: "#F0B72F", Red: "#FF6A69", PillBg: "#3D3D3D", SelBg: "#0050B3", SelFg: "#FFFFFF", SelSub: "#003A80", SelSubFg: "#E0F0FF", CodeBg: "#1A1A1A", CodeFg: "#FFD866", Bracket: "#9ECBFF", KeyName: "#FFFFFF"},
-	{Name: "solarized-dark", Label: "Solarized dark", Primary: "#93A1A1", Second: "#839496", Muted: "#586E75", Rule: "#073642", Blue: "#268BD2", Green: "#859900", Amber: "#B58900", Red: "#DC322F", PillBg: "#073642", SelBg: "#268BD2", SelFg: "#FDF6E3", SelSub: "#073642", SelSubFg: "#93A1A1", CodeBg: "#073642", CodeFg: "#CB4B16", Bracket: "#2AA198", KeyName: "#EEE8D5"},
-	{Name: "solarized-light", Label: "Solarized light", Primary: "#586E75", Second: "#657B83", Muted: "#93A1A1", Rule: "#EEE8D5", Blue: "#268BD2", Green: "#859900", Amber: "#B58900", Red: "#DC322F", PillBg: "#EEE8D5", SelBg: "#268BD2", SelFg: "#FDF6E3", SelSub: "#EEE8D5", SelSubFg: "#586E75", CodeBg: "#EEE8D5", CodeFg: "#CB4B16", Bracket: "#2AA198", KeyName: "#073642"},
+	{Name: "dark", Primary: "#E6EDF3", Second: "#9CA3AF", Muted: "#6E7681", Rule: "#30363D", Blue: "#58A6FF", Green: "#3FB950", Amber: "#D29922", Red: "#F85149", PillBg: "#30363D", SelBg: "#224B7A", SelFg: "#FFFFFF", SelSub: "#1A3554", SelSubFg: "#B9D6F2", CodeBg: "#262B36", CodeFg: "#E5C07B", Bracket: "#79C0FF", KeyName: "#C9D1D9"},
+	{Name: "light", Primary: "#1F2328", Second: "#59636E", Muted: "#818B98", Rule: "#D1D9E0", Blue: "#0969DA", Green: "#1A7F37", Amber: "#9A6700", Red: "#D1242F", PillBg: "#EAEEF2", SelBg: "#B6E3FF", SelFg: "#0A3069", SelSub: "#DDF4FF", SelSubFg: "#0550AE", CodeBg: "#EFF1F3", CodeFg: "#953800", Bracket: "#0550AE", KeyName: "#393F46"},
+	{Name: "high-contrast", Primary: "#FFFFFF", Second: "#D0D0D0", Muted: "#A0A0A0", Rule: "#7A7A7A", Blue: "#71B7FF", Green: "#26CD4D", Amber: "#F0B72F", Red: "#FF6A69", PillBg: "#3D3D3D", SelBg: "#0050B3", SelFg: "#FFFFFF", SelSub: "#003A80", SelSubFg: "#E0F0FF", CodeBg: "#1A1A1A", CodeFg: "#FFD866", Bracket: "#9ECBFF", KeyName: "#FFFFFF"},
+	{Name: "solarized-dark", Primary: "#93A1A1", Second: "#839496", Muted: "#586E75", Rule: "#073642", Blue: "#268BD2", Green: "#859900", Amber: "#B58900", Red: "#DC322F", PillBg: "#073642", SelBg: "#268BD2", SelFg: "#FDF6E3", SelSub: "#073642", SelSubFg: "#93A1A1", CodeBg: "#073642", CodeFg: "#CB4B16", Bracket: "#2AA198", KeyName: "#EEE8D5"},
+	{Name: "solarized-light", Primary: "#586E75", Second: "#657B83", Muted: "#93A1A1", Rule: "#EEE8D5", Blue: "#268BD2", Green: "#859900", Amber: "#B58900", Red: "#DC322F", PillBg: "#EEE8D5", SelBg: "#268BD2", SelFg: "#FDF6E3", SelSub: "#EEE8D5", SelSubFg: "#586E75", CodeBg: "#EEE8D5", CodeFg: "#CB4B16", Bracket: "#2AA198", KeyName: "#073642"},
 }
+
+// themeLabel is the theme's display name in the current language.
+func themeLabel(p palette) string { return T("theme." + p.Name) }
 
 func themeIndex(name string) int {
 	for i, t := range themes {

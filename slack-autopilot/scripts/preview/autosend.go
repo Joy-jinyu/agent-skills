@@ -97,12 +97,24 @@ func (r AutosendRule) matches(d Draft) bool {
 	return false
 }
 
+// describe is the language-neutral rule name used in JSON output.
 func (r AutosendRule) describe() string {
 	switch r.Kind {
 	case "all":
 		return "all drafts"
 	case "channel":
 		return "channel " + r.Target
+	}
+	return fallback(r.Label, r.Target)
+}
+
+// describeLocal is describe in the current language, for the console and human CLI output.
+func (r AutosendRule) describeLocal() string {
+	switch r.Kind {
+	case "all":
+		return T("rule.all")
+	case "channel":
+		return T("rule.channel", r.Target)
 	}
 	return fallback(r.Label, r.Target)
 }
@@ -271,16 +283,16 @@ func (c countdownChanges) note(delay int) string {
 	switch c.started {
 	case 0:
 	case 1:
-		parts = append(parts, fmt.Sprintf("1 pending draft will send in %ds", delay))
+		parts = append(parts, T("note.startedOne", secs(delay)))
 	default:
-		parts = append(parts, fmt.Sprintf("%d pending drafts will send in %ds", c.started, delay))
+		parts = append(parts, T("note.started", c.started, secs(delay)))
 	}
 	switch c.cleared {
 	case 0:
 	case 1:
-		parts = append(parts, "1 countdown cleared")
+		parts = append(parts, T("note.clearedOne"))
 	default:
-		parts = append(parts, fmt.Sprintf("%d countdowns cleared", c.cleared))
+		parts = append(parts, T("note.cleared", c.cleared))
 	}
 	return strings.Join(parts, " · ")
 }
@@ -542,7 +554,7 @@ func runAutosendCLI(root string, args []string) int {
 	if err != nil {
 		return 2
 	}
-	store, err := openStore(*homeFlag)
+	store, err := openCLIStore(*homeFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -592,7 +604,7 @@ func runAutosendCLI(root string, args []string) int {
 			fmt.Fprintf(os.Stderr, "draft is not pending or does not exist: %s\n", pos[1])
 			return 1
 		}
-		fmt.Printf("Auto-send cancelled: %s\n", pos[1])
+		fmt.Println(T("cli.autoCancelled", pos[1]))
 		return 0
 	case "due":
 		return printDueResults(store, *jsonFlag)
@@ -643,18 +655,18 @@ func printDueResults(store *Store, asJSON bool) int {
 		switch {
 		case r.Status == autoSendFail:
 			code = 1
-			fmt.Fprintf(os.Stderr, "Auto-send failed: id=%s to=%s error=%s (back in Pending)\n", r.ID, r.To, r.Error)
+			fmt.Fprintln(os.Stderr, T("cli.due.failed", r.ID, r.To, r.Error))
 		case r.Status == autoSendUncertain:
 			code = 1
-			fmt.Fprintf(os.Stderr, "Send uncertain: id=%s to=%s — check Slack (%s)\n", r.ID, r.To, r.Error)
+			fmt.Fprintln(os.Stderr, T("cli.due.uncertain", r.ID, r.To, r.Error))
 		case r.Status == autoSendUnrecorded:
 			code = 1
-			fmt.Fprintf(os.Stderr, "Auto-sent but not recorded: id=%s to=%s ts=%s — check Slack (%s)\n", r.ID, r.To, r.TS, r.Error)
+			fmt.Fprintln(os.Stderr, T("cli.due.unrecorded", r.ID, r.To, r.TS, r.Error))
 		case asJSON:
 		case r.Status == autoSendStale:
-			fmt.Printf("Auto-send expired: id=%s to=%s (overdue by more than %s, not sent; review it)\n", r.ID, r.To, formatInterval(int(autosendStaleAfter.Seconds())))
+			fmt.Println(T("cli.due.stale", r.ID, r.To, formatInterval(int(autosendStaleAfter.Seconds()))))
 		default:
-			fmt.Printf("Auto-sent: id=%s to=%s ts=%s\n", r.ID, r.To, r.TS)
+			fmt.Println(T("cli.due.sent", r.ID, r.To, r.TS))
 		}
 	}
 	if err != nil {
@@ -679,6 +691,7 @@ type scheduledDraft struct {
 	AutoSendAt  string `json:"auto_send_at"`
 	SecondsLeft int    `json:"seconds_left"`
 	Rule        string `json:"rule"`
+	ruleLocal   string
 }
 
 func printAutosendStatus(store *Store, asJSON bool) int {
@@ -706,7 +719,7 @@ func printAutosendStatus(store *Store, asJSON bool) int {
 			continue
 		}
 		rule, _ := cfg.matchingRule(d)
-		scheduled = append(scheduled, scheduledDraft{ID: d.ID, To: d.Meta.To, Channel: d.Meta.Channel, AutoSendAt: d.AutoSendAt, SecondsLeft: left, Rule: rule.describe()})
+		scheduled = append(scheduled, scheduledDraft{ID: d.ID, To: d.Meta.To, Channel: d.Meta.Channel, AutoSendAt: d.AutoSendAt, SecondsLeft: left, Rule: rule.describe(), ruleLocal: rule.describeLocal()})
 	}
 	rules := cfg.rules
 	if rules == nil {
@@ -724,15 +737,15 @@ func printAutosendStatus(store *Store, asJSON bool) int {
 		fmt.Println(string(out))
 		return 0
 	}
-	state := "on"
-	if !cfg.enabled {
-		state = "off"
-	}
-	fmt.Printf("Auto-send %s · delay %ds\n", state, cfg.delay)
-	if len(rules) == 0 {
-		fmt.Println("Rules: none (every draft waits for your send)")
+	if cfg.enabled {
+		fmt.Println(T("cli.auto.on", secs(cfg.delay)))
 	} else {
-		fmt.Println("Rules:")
+		fmt.Println(T("cli.auto.off", secs(cfg.delay)))
+	}
+	if len(rules) == 0 {
+		fmt.Println(T("cli.auto.noRules"))
+	} else {
+		fmt.Println(T("cli.auto.rules"))
 		for _, r := range rules {
 			line := "  " + strings.TrimSpace(r.Kind+" "+r.Target)
 			if r.Label != "" {
@@ -742,19 +755,19 @@ func printAutosendStatus(store *Store, asJSON bool) int {
 		}
 	}
 	if len(scheduled) > 0 {
-		fmt.Println("Scheduled:")
+		fmt.Println(T("cli.auto.scheduled"))
 		for _, sd := range scheduled {
-			fmt.Printf("  %s · %s · in %ds (%s) · %s\n", sd.ID, sd.To, sd.SecondsLeft, localClock(sd.AutoSendAt), sd.Rule)
+			fmt.Println("  " + T("cli.auto.scheduledRow", sd.ID, sd.To, secs(sd.SecondsLeft), localClock(sd.AutoSendAt), sd.ruleLocal))
 		}
 	}
 	if len(sending) > 0 {
-		fmt.Println("Sending:")
+		fmt.Println(T("cli.auto.sending"))
 		for _, sd := range sending {
-			state := "in flight"
+			state := T("cli.auto.inFlight")
 			if sd.Stuck {
-				state = "stuck — check Slack, then draft skip or draft release"
+				state = T("cli.auto.stuck")
 			}
-			fmt.Printf("  %s · %s · claimed %ds ago · %s\n", sd.ID, sd.To, sd.SecondsAgo, state)
+			fmt.Println("  " + T("cli.auto.sendingRow", sd.ID, sd.To, secs(sd.SecondsAgo), state))
 		}
 	}
 	return 0

@@ -42,6 +42,8 @@ func runCLI(root string, args []string) int {
 		return runNotifyCLI(root, args[1:])
 	case "autosend":
 		return runAutosendCLI(root, args[1:])
+	case "lang":
+		return runLangCLI(root, args[1:])
 	case "-h", "--help", "help":
 		printRootUsage()
 		return 0
@@ -86,7 +88,10 @@ Commands:
   autosend remove user <U…>|channel <ID>|all
                         Remove a rule
   autosend cancel <id>  Stop one draft's countdown (it waits for your send again)
-  autosend due          Send drafts whose countdown has ended (--json)`)
+  autosend due          Send drafts whose countdown has ended (--json)
+  notify message <kind> [<id> [<to>]]
+                        Print a review-nag.sh notification in the console language
+  lang [<code>]         Show or set the console and CLI language (en|zh-Hans|zh-Hant|ja|ko; --json)`)
 }
 
 func parseFlagsAnyOrder(fs *flag.FlagSet, args []string) ([]string, error) {
@@ -168,7 +173,7 @@ func cmdDraftAdd(root string, args []string) int {
 		}
 	}
 
-	store, err := openStore(*homeFlag)
+	store, err := openCLIStore(*homeFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -245,9 +250,9 @@ func cmdDraftAdd(root string, args []string) int {
 	if *asJSON {
 		_ = json.NewEncoder(os.Stdout).Encode(created)
 	} else if left, ok := secondsUntil(created.AutoSendAt, time.Now()); ok {
-		fmt.Printf("⏱ Auto-send in %ds · %s · %s · id=%s\n", left, created.Meta.To, created.Topic, created.ID)
+		fmt.Println("⏱ " + T("cli.add.auto", secs(left), created.Meta.To, created.Topic, created.ID))
 	} else {
-		fmt.Printf("📝 Queued for review · %s · %s · id=%s\n", created.Meta.To, created.Topic, created.ID)
+		fmt.Println("📝 " + T("cli.add.queued", created.Meta.To, created.Topic, created.ID))
 	}
 	return 0
 }
@@ -270,7 +275,7 @@ func cmdDraftList(root string, args []string) int {
 		return 2
 	}
 
-	store, err := openStore(*homeFlag)
+	store, err := openCLIStore(*homeFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -311,7 +316,7 @@ func cmdDraftShow(root string, args []string) int {
 		return 2
 	}
 
-	store, err := openStore(*homeFlag)
+	store, err := openCLIStore(*homeFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -352,7 +357,7 @@ func cmdDraftCurrent(root string, args []string) int {
 		return 2
 	}
 
-	store, err := openStore(*homeFlag)
+	store, err := openCLIStore(*homeFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -410,7 +415,7 @@ func cmdDraftUpdate(root string, args []string) int {
 		return 2
 	}
 
-	store, err := openStore(*homeFlag)
+	store, err := openCLIStore(*homeFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -506,7 +511,7 @@ func cmdDraftUpdate(root string, args []string) int {
 		fmt.Fprintf(os.Stderr, "update failed: %v\n", err)
 		return 1
 	}
-	fmt.Printf("Updated: %s\n", d.ID)
+	fmt.Println(T("cli.updated", d.ID))
 	return 0
 }
 
@@ -518,7 +523,7 @@ func cmdDraftSend(root string, args []string) int {
 		return 2
 	}
 
-	store, err := openStore(*homeFlag)
+	store, err := openCLIStore(*homeFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -539,7 +544,7 @@ func cmdDraftSend(root string, args []string) int {
 	if threadLabel == "" {
 		threadLabel = "none"
 	}
-	fmt.Printf("Sent: id=%s channel=%s thread_ts=%s ts=%s\n", sent.ID, sent.Meta.Channel, threadLabel, sent.SentTS)
+	fmt.Println(T("cli.sent", sent.ID, sent.Meta.Channel, threadLabel, sent.SentTS))
 	return 0
 }
 
@@ -551,7 +556,7 @@ func cmdDraftSkip(root string, args []string) int {
 		return 2
 	}
 
-	store, err := openStore(*homeFlag)
+	store, err := openCLIStore(*homeFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -573,7 +578,7 @@ func cmdDraftSkip(root string, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	fmt.Printf("Skipped: %s\n", id)
+	fmt.Println(T("cli.skipped", id))
 	return 0
 }
 
@@ -589,7 +594,7 @@ func cmdDraftRelease(root string, args []string) int {
 		return 2
 	}
 
-	store, err := openStore(*homeFlag)
+	store, err := openCLIStore(*homeFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -600,7 +605,7 @@ func cmdDraftRelease(root string, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	fmt.Printf("Released to pending (auto-send cancelled): %s\n", pos[0])
+	fmt.Println(T("cli.released", pos[0]))
 	return 0
 }
 
@@ -613,7 +618,7 @@ func cmdDraftWatch(root string, args []string) int {
 		return 2
 	}
 
-	store, err := openStore(*homeFlag)
+	store, err := openCLIStore(*homeFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

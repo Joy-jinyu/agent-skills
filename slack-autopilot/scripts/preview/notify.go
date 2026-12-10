@@ -64,9 +64,9 @@ func nextNotifyPreset(cur int) int {
 
 func formatInterval(seconds int) string {
 	if seconds%60 == 0 {
-		return fmt.Sprintf("%d min", seconds/60)
+		return T("dur.min", seconds/60)
 	}
-	return fmt.Sprintf("%d s", seconds)
+	return T("dur.sec", seconds)
 }
 
 // parseInterval accepts a Go duration (90s, 5m) or plain seconds.
@@ -82,6 +82,9 @@ func parseInterval(v string) (int, error) {
 }
 
 func runNotifyCLI(root string, args []string) int {
+	if len(args) > 0 && args[0] == "message" {
+		return runNotifyMessage(root, args[1:])
+	}
 	fs := flag.NewFlagSet("notify", flag.ContinueOnError)
 	homeFlag := fs.String("home", root, "autopilot data directory")
 	jsonFlag := fs.Bool("json", false, "output JSON")
@@ -89,7 +92,7 @@ func runNotifyCLI(root string, args []string) int {
 	if err != nil {
 		return 2
 	}
-	store, err := openStore(*homeFlag)
+	store, err := openCLIStore(*homeFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -135,10 +138,10 @@ func runNotifyCLI(root string, args []string) int {
 		fmt.Println(string(out))
 		return 0
 	}
-	state := "on"
-	if !on {
-		state = "off"
+	if on {
+		fmt.Println(T("cli.notify.on", formatInterval(every)))
+	} else {
+		fmt.Println(T("cli.notify.off", formatInterval(every)))
 	}
-	fmt.Printf("Reminders %s · every %s\n", state, formatInterval(every))
 	return 0
 }

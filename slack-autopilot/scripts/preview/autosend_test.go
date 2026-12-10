@@ -484,8 +484,8 @@ func TestTUIToggleRuleShowsCountdown(t *testing.T) {
 	}
 
 	m = press(m, "j", "a")
-	if view = screen(t, m, 80, 24); !strings.Contains(view, "This draft has no user ID") {
-		t.Fatalf("draft without user ID should flash:\n%s", view)
+	if view = screen(t, m, 80, 24); !strings.Contains(view, "Looking up who this DM is with") {
+		t.Fatalf("DM draft without user ID should start a lookup:\n%s", view)
 	}
 	m = press(m, "A")
 	if cfg, _ = store.AutosendConfig(); len(cfg.rules) != 1 || cfg.rules[0].Kind != "channel" || cfg.rules[0].Target != dmID {
@@ -856,7 +856,7 @@ func TestEditRefusesDraftThatLeftPending(t *testing.T) {
 	if cmd != nil {
 		t.Fatalf("e must not open the editor for a draft that left Pending")
 	}
-	if view := screen(t, u.(model), 80, 24); !strings.Contains(view, "Draft is sending, not editable") {
+	if view := screen(t, u.(model), 80, 24); !strings.Contains(view, "Not editable (status: Sending)") {
 		t.Fatalf("expected not-editable flash:\n%s", view)
 	}
 }
@@ -1245,5 +1245,163 @@ func TestPostFinishingAfterStuckThresholdIsStillRecorded(t *testing.T) {
 	}
 	if got := mustGet(t, store, d.ID).Status; got != "sent" || callCount(t, log) != 1 {
 		t.Fatalf("expected sent after one post, got %s", got)
+	}
+}
+
+// keyCmd presses one key and returns the command the model asked to run.
+func keyCmd(m model, key string) (model, tea.Cmd) {
+	u, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
+	return u.(model), cmd
+}
+
+func TestPersonKeyLooksUpDMPartnerForOldDrafts(t *testing.T) {
+	store := newTestStore(t)
+	fakeSlackctl(t, `case "$1 $2" in
+"auth test") echo '{"ok":true,"user_id":"U0000000009"}' ;;
+"message list") echo '[{"user":"U0000000009"},{"user":"B0000000001"},{"user":"`+bobID+`"}]' ;;
+esac
+`)
+	old := addDraft(t, store, "Bob", "", dmID)
+	m := sized(newModel(store, nil), 80, 24)
+	m, cmd := keyCmd(m, "a")
+	if cmd == nil {
+		t.Fatal("a on a DM draft without user ID should start a lookup")
+	}
+	u, _ := m.Update(cmd())
+	m = u.(model)
+	got, err := store.GetDraft(old.ID)
+	if err != nil || got.Meta.RecipientUser != bobID {
+		t.Fatalf("lookup should save Bob's ID on the draft, got %q %v", got.Meta.RecipientUser, err)
+	}
+	cfg, _ := store.AutosendConfig()
+	if len(cfg.rules) != 1 || cfg.rules[0].Kind != "user" || cfg.rules[0].Target != bobID || cfg.rules[0].Label != "Bob" {
+		t.Fatalf("a should add Bob's person rule, got %+v", cfg.rules)
+	}
+	if view := screen(t, m, 80, 24); !strings.Contains(view, "Auto-send on for Bob") {
+		t.Fatalf("expected confirmation:\n%s", view)
+	}
+	// Pressing a again now uses the saved ID directly and removes the rule.
+	if m, cmd = keyCmd(m, "a"); cmd != nil {
+		t.Fatal("second a should not look up again")
+	}
+	if cfg, _ = store.AutosendConfig(); len(cfg.rules) != 0 {
+		t.Fatalf("second a should remove the rule, got %+v", cfg.rules)
+	}
+}
+
+func TestPersonKeyLookupFailureAndChannelDrafts(t *testing.T) {
+	store := newTestStore(t)
+	fakeSlackctl(t, `case "$1 $2" in
+"auth test") echo '{"ok":true,"user_id":"U0000000009"}' ;;
+"message list") echo '[{"user":"U0000000009"}]' ;;
+esac
+`)
+	addDraft(t, store, "Carol", "", "C0000000001")
+	addDraft(t, store, "Bob", "", dmID)
+	m := sized(newModel(store, nil), 80, 24)
+	m, cmd := keyCmd(m, "a")
+	if cmd != nil || !strings.Contains(screen(t, m, 80, 24), "This draft has no user ID · press A for this channel") {
+		t.Fatalf("a channel draft without user ID has no lookup and points to A:\n%s", screen(t, m, 80, 24))
+	}
+	m, cmd = keyCmd(press(m, "j"), "a")
+	if cmd == nil {
+		t.Fatal("DM draft should start a lookup")
+	}
+	u, _ := m.Update(cmd())
+	m = u.(model)
+	if view := screen(t, m, 80, 24); !strings.Contains(view, "No recent message from the other person in this DM") {
+		t.Fatalf("lookup with only the user's own messages should fail clearly:\n%s", view)
+	}
+	if cfg, _ := store.AutosendConfig(); len(cfg.rules) != 0 {
+		t.Fatalf("a failed lookup adds no rule, got %+v", cfg.rules)
+	}
+}
+
+func TestPersonKeyDoublePressAndExistingRule(t *testing.T) {
+	store := newTestStore(t)
+	fakeSlackctl(t, `case "$1 $2" in
+"auth test") echo '{"ok":true,"user_id":"U0000000009"}' ;;
+"message list") echo '[{"user":"USLACKBOT"},{"user":"`+bobID+`"}]' ;;
+esac
+`)
+	addDraft(t, store, "Bob", "", dmID)
+	m := sized(newModel(store, nil), 80, 24)
+	m, first := keyCmd(m, "a")
+	m, second := keyCmd(m, "a")
+	if first == nil || second != nil {
+		t.Fatalf("a second a while the lookup runs must not start another (first=%v second=%v)", first != nil, second != nil)
+	}
+	u, _ := m.Update(first())
+	m = u.(model)
+	cfg, _ := store.AutosendConfig()
+	if len(cfg.rules) != 1 || cfg.rules[0].Target != bobID {
+		t.Fatalf("lookup should add Bob (skipping Slackbot), got %+v", cfg.rules)
+	}
+
+	// Another old DM draft for Bob: the lookup must keep his existing rule, not toggle it off.
+	addDraft(t, store, "Bob", "", dmID)
+	m = sized(newModel(store, nil), 80, 24)
+	m, cmd := keyCmd(press(m, "j"), "a")
+	if cmd == nil {
+		t.Fatal("draft without user ID should look up")
+	}
+	u, _ = m.Update(cmd())
+	m = u.(model)
+	if cfg, _ = store.AutosendConfig(); len(cfg.rules) != 1 {
+		t.Fatalf("existing rule must stay on, got %+v", cfg.rules)
+	}
+	if view := screen(t, m, 80, 24); !strings.Contains(view, "Auto-send already on for Bob") {
+		t.Fatalf("expected 'already on':\n%s", view)
+	}
+}
+
+func TestLookupOnOldDraftStartsCountdownUnderExistingRule(t *testing.T) {
+	store := newTestStore(t)
+	fakeSlackctl(t, `case "$1 $2" in
+"auth test") echo '{"ok":true,"user_id":"U0000000009"}' ;;
+"message list") echo '[{"user":"`+bobID+`"}]' ;;
+esac
+`)
+	if _, err := store.AddAutosendRule("user", bobID, "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	old := addDraft(t, store, "Bob", "", dmID)
+	if mustGet(t, store, old.ID).AutoSendAt != "" {
+		t.Fatal("a draft without user ID cannot match the person rule yet")
+	}
+	m := sized(newModel(store, nil), 80, 24)
+	m, cmd := keyCmd(m, "a")
+	if cmd == nil {
+		t.Fatal("expected a lookup")
+	}
+	u, _ := m.Update(cmd())
+	m = u.(model)
+	if mustGet(t, store, old.ID).AutoSendAt == "" {
+		t.Fatal("saving the user ID under an existing rule must start the countdown")
+	}
+	if view := screen(t, m, 80, 24); !strings.Contains(view, "Auto-send already on for Bob") || !strings.Contains(view, "⏱") {
+		t.Fatalf("expected 'already on' and a countdown:\n%s", view)
+	}
+}
+
+func TestLookupWithNoPartnerPointsToChannelKey(t *testing.T) {
+	store := newTestStore(t)
+	fakeSlackctl(t, `case "$1 $2" in
+"auth test") echo '{"ok":true,"user_id":"U0000000009"}' ;;
+"message list") echo '[{"user":"U0000000009"}]' ;;
+esac
+`)
+	addDraft(t, store, "Bob", "", dmID)
+	m := sized(newModel(store, nil), 80, 24)
+	if err := store.SetLanguage("zh-Hans"); err != nil {
+		t.Fatal(err)
+	}
+	m.syncLanguage()
+	defer func() { _ = store.SetLanguage("en"); m.syncLanguage() }()
+	m, cmd := keyCmd(m, "a")
+	u, _ := m.Update(cmd())
+	m = u.(model)
+	if view := screen(t, m, 80, 24); !strings.Contains(view, "这条私聊里最近没有对方的消息") {
+		t.Fatalf("expected the translated no-partner message:\n%s", view)
 	}
 }
