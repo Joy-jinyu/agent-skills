@@ -10,7 +10,13 @@ Skills for coding agents such as Claude Code and Codex. Each skill is a self-con
 
 ## Install
 
-Clone the repository and link a skill into the skills directory your agent reads, for example:
+With the [skills CLI](https://skills.sh), which links the skill into the agents it finds (Claude Code, Codex, and others):
+
+```sh
+npx skills add Joy-jinyu/agent-skills --skill slack-autopilot
+```
+
+Or clone the repository and link a skill into the skills directory your agent reads, for example:
 
 ```sh
 git clone https://github.com/Joy-jinyu/agent-skills.git
