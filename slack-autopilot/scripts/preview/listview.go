@@ -84,7 +84,7 @@ func groupKey(d Draft, mode groupMode, now time.Time) string {
 		}
 		return T("date.earlier")
 	case groupKind:
-		return fallback(conversationKind(d), T("group.unknownKind"))
+		return fallback(conversationPlace(d), T("group.unknownKind"))
 	case groupChannel:
 		return fallback(fallback(d.channelTitle(), d.Meta.Channel), T("group.noChannel"))
 	}

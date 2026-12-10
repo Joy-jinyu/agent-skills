@@ -129,14 +129,17 @@ func boxDot(kind boxKind, selected bool) string {
 // minChannelNameWidth is the fewest columns a cut channel name keeps ("#a…"); below that the row end gives way.
 const minChannelNameWidth = 4
 
-// draftSubline is a row's second line, "topic · #name · Thread · 16:32", fitted to width: when it is tight the kind
-// word goes first, then the channel name is cut with "…", so the time stays. Without a name it reads
-// "topic · Thread · 16:32".
+// draftSubline is a row's second line, "topic · #name · Thread · 16:32" (without a name "topic · DM · Thread ·
+// 16:32"), fitted to width: when it is tight the kind words go first, then the channel name is cut with "…", so the
+// time stays.
 func draftSubline(d Draft, width int) string {
 	topic, title, kind, ts := d.Topic, d.channelTitle(), conversationKind(d), shortTime(d)
 	full := joinMeta(topic, title, kind, ts)
-	if title == "" || ansi.StringWidth(full) <= width {
+	if ansi.StringWidth(full) <= width {
 		return full
+	}
+	if title == "" {
+		return joinMeta(topic, ts)
 	}
 	if line := joinMeta(topic, title, ts); ansi.StringWidth(line) <= width {
 		return line
@@ -145,17 +148,20 @@ func draftSubline(d Draft, width int) string {
 	return joinMeta(topic, ansi.Truncate(title, max(minChannelNameWidth, room), "…"), ts)
 }
 
-// bodyTarget is the right side of the body header: "#name · Thread" (or "· Channel") once the name is known, else
-// the channel ID as before. A long name is cut with "…" to fit width, the room beside the header's left part.
+// bodyTarget is the right side of the body header: "#name · Thread" (or just "#name") once the name is known, else
+// the channel ID, followed by the kind for a thread reply ("D… · DM · Thread"). A long name is cut with "…" to fit width, the room beside the header's left part.
 func bodyTarget(d Draft, width int) string {
 	title := d.channelTitle()
 	if title == "" {
 		if d.Meta.ThreadTS != "" {
-			return d.Meta.Channel + " · " + T("body.thread")
+			return joinMeta(d.Meta.Channel, conversationKind(d))
 		}
 		return d.Meta.Channel
 	}
-	rest := " · " + conversationKind(d)
+	rest := ""
+	if kind := conversationKind(d); kind != "" {
+		rest = " · " + kind
+	}
 	return ansi.Truncate(title, max(minChannelNameWidth, width-ansi.StringWidth(rest)), "…") + rest
 }
 
@@ -178,17 +184,28 @@ func (d Draft) channelTitle() string {
 	return "#" + d.channelName
 }
 
-// conversationKind is DM / Thread / Channel; shared by the list subtitle and conversation grouping.
-func conversationKind(d Draft) string {
+// conversationPlace is where the draft goes, DM or Channel; conversation grouping uses it.
+func conversationPlace(d Draft) string {
 	switch {
-	case d.Meta.ThreadTS != "":
-		return T("kind.thread")
 	case strings.HasPrefix(d.Meta.Channel, "D"):
 		return T("kind.dm")
 	case d.Meta.Channel != "":
 		return T("kind.channel")
 	}
 	return ""
+}
+
+// conversationKind is the place plus "Thread" for a thread reply ("DM · Thread"). Beside a "#name" the place is
+// left out, since "#" already says channel, so a named channel reads "#name · Thread" or just "#name".
+func conversationKind(d Draft) string {
+	place := conversationPlace(d)
+	if d.channelTitle() != "" {
+		place = ""
+	}
+	if d.Meta.ThreadTS == "" {
+		return place
+	}
+	return joinMeta(place, T("kind.thread"))
 }
 
 // shortTime returns HH:MM of the created time (or updated time), accepting "2006-01-02 15:04" and RFC3339 (shown in local time).

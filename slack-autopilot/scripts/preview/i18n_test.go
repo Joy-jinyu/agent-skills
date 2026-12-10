@@ -169,7 +169,7 @@ func TestEveryLanguageFits80x24(t *testing.T) {
 			m = press(m, "m")
 			mustContain(t, screen(t, m, w, h), "grouped", m.group.label(), "Bob · 1")
 			m = press(m, "m", "m")
-			mustContain(t, screen(t, m, w, h), "by kind", T("kind.dm")+" · 1", T("kind.thread")+" · 1")
+			mustContain(t, screen(t, m, w, h), "by kind", T("kind.dm")+" · 1", T("kind.channel")+" · 1")
 			m = press(m, "m", "m", "z")
 			mustContain(t, screen(t, m, w, h), "full list", T("header.fullList"))
 			m = press(m, "z")

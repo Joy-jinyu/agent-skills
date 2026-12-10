@@ -58,7 +58,6 @@ var catalogZhHans = map[string]string{
 	"badge.stuck":   "发送卡住，请查看 Slack",
 
 	"body.reply":      "回复",
-	"body.thread":     "讨论串",
 	"body.empty":      "回复正文为空",
 	"body.autoSendIn": "%s后自动发送",
 

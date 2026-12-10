@@ -62,7 +62,7 @@ INSERT INTO autosend_rules (kind, target, label, channel_name) VALUES ('channel'
 	}
 	addDraft(t, store, "Carol", "", channelID)
 	m := sized(newModel(store, nil), 80, 24)
-	if h := bodyHeader(screen(t, m, 80, 24)); !strings.Contains(h, "#release-train · "+T("kind.channel")) {
+	if h := bodyHeader(screen(t, m, 80, 24)); !strings.HasSuffix(strings.TrimSpace(h), "#release-train") {
 		t.Fatalf("a draft in the rule's channel shares the migrated name: %q", h)
 	}
 
@@ -94,7 +94,7 @@ func TestLookupCachesEveryListedName(t *testing.T) {
 		t.Fatalf("add exit %d", code)
 	}
 	m := press(sized(newModel(store, nil), 80, 24), "l")
-	if h := bodyHeader(screen(t, m, 80, 24)); !strings.Contains(h, "#mpdm-a--b-1 · "+T("kind.channel")) {
+	if h := bodyHeader(screen(t, m, 80, 24)); !strings.HasSuffix(strings.TrimSpace(h), "#mpdm-a--b-1") {
 		t.Fatalf("the CLI lookup should also name the sent draft's channel: %q", h)
 	}
 }
@@ -167,8 +167,8 @@ func TestDraftChannelNameInHeaderRowGroupAndSearch(t *testing.T) {
 
 	m := sized(newModel(store, nil), w, h)
 	view := screen(t, m, w, h)
-	mustContain(t, bodyHeader(view), "header without name", channelID+" · "+T("body.thread"))
-	mustContain(t, view, "without name", "deploy · "+T("kind.thread")+" · "+ts, channelID+" · 1")
+	mustContain(t, bodyHeader(view), "header without name", channelID+" · "+T("kind.channel")+" · "+T("kind.thread"))
+	mustContain(t, view, "without name", "deploy · "+T("kind.channel")+" · "+T("kind.thread")+" · "+ts, channelID+" · 1")
 	if m = press(m, "/", "release"); !strings.Contains(screen(t, m, w, h), T("list.noMatch.pending", "release")) {
 		t.Fatal("search must not match a name that is not known")
 	}
@@ -186,6 +186,34 @@ func TestDraftChannelNameInHeaderRowGroupAndSearch(t *testing.T) {
 		mm := press(m, "/", q)
 		if v := screen(t, mm, w, h); !strings.Contains(v, "1  Carol") {
 			t.Fatalf("search %q should match the channel name:\n%s", q, v)
+		}
+	}
+}
+
+func TestDMThreadReplyKeepsDM(t *testing.T) {
+	const w, h = 80, 24
+	store := newTestStore(t)
+	d, err := store.AddDraft(Draft{Topic: "t", Body: "on it", Meta: DraftMeta{To: "Bob", Channel: dmID, ThreadTS: "1.2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := sized(newModel(store, nil), w, h)
+	view := screen(t, m, w, h)
+	mustContain(t, view, "row", "t · "+T("kind.dm")+" · "+T("kind.thread")+" · "+shortTime(d))
+	mustContain(t, bodyHeader(view), "header", dmID+" · "+T("kind.dm")+" · "+T("kind.thread"))
+	long := strings.Repeat("x", 60)
+	tight := Draft{Topic: long, Meta: DraftMeta{Channel: dmID, ThreadTS: "1.2", Created: d.Meta.Created}}
+	if row := draftSubline(tight, 70); row != long+" · "+shortTime(tight) {
+		t.Fatalf("a tight row without a name drops the kind and keeps the time: %q", row)
+	}
+	if err := store.SetState(stateGroupMode, "kind"); err != nil {
+		t.Fatal(err)
+	}
+	view = screen(t, sized(newModel(store, nil), w, h), w, h)
+	mustContain(t, view, "grouped by kind", T("kind.dm")+" · 1")
+	for _, line := range strings.Split(view, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), T("kind.thread")+" · ") {
+			t.Fatalf("a thread reply is not a group of its own:\n%s", view)
 		}
 	}
 }
@@ -244,7 +272,10 @@ func TestLongDraftChannelNameFits80x24(t *testing.T) {
 
 			for tab, d := range []Draft{p, s} {
 				view := screen(t, m, w, h)
-				mustContain(t, bodyHeader(view), "header", "#频频", "…", " · "+conversationKind(d))
+				wantEnd := []string{"… · " + T("kind.thread"), "…"}[tab]
+				if hd := strings.TrimSpace(bodyHeader(view)); !strings.Contains(hd, "#频频") || !strings.HasSuffix(hd, wantEnd) {
+					t.Fatalf("tab %d: header should cut the name and end with %q: %q", tab, wantEnd, hd)
+				}
 				row := lineWith(view, d.Topic+" · #频")
 				if !strings.Contains(row, "…") || !strings.HasSuffix(strings.TrimRight(row, " "), " · "+shortTime(d)) {
 					t.Fatalf("tab %d: row should cut the name and keep the time: %q\n%s", tab, row, view)

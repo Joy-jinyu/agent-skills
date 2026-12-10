@@ -58,7 +58,6 @@ var catalogKo = map[string]string{
 	"badge.stuck":   "전송 멈춤 · Slack 확인",
 
 	"body.reply":      "답장",
-	"body.thread":     "스레드",
 	"body.empty":      "답장 본문이 없습니다",
 	"body.autoSendIn": "%s 후 자동 전송",
 

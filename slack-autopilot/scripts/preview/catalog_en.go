@@ -59,7 +59,6 @@ var catalogEn = map[string]string{
 	"badge.stuck":   "sending — check Slack",
 
 	"body.reply":      "Reply",
-	"body.thread":     "thread",
 	"body.empty":      "No reply body",
 	"body.autoSendIn": "Auto-send in %s",
 

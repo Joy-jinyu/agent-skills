@@ -58,7 +58,6 @@ var catalogJa = map[string]string{
 	"badge.stuck":   "送信未完了・Slack を確認",
 
 	"body.reply":      "返信",
-	"body.thread":     "スレッド",
 	"body.empty":      "返信の本文がありません",
 	"body.autoSendIn": "%s後に自動送信",
 
