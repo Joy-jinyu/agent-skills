@@ -375,8 +375,10 @@ exit 1
 }
 
 func TestShortTimeHandlesRFC3339(t *testing.T) {
+	offset, _ := time.Parse(time.RFC3339, "2026-12-09T17:45:00+08:00")
 	cases := map[string]string{
-		"2026-12-09T17:45:00+08:00": "17:45",
+		// An explicit offset is shown in the viewer's zone, so the expected clock depends on TZ.
+		"2026-12-09T17:45:00+08:00": offset.Local().Format("15:04"),
 		"2026-12-09 23:49":          "23:49",
 	}
 	for in, want := range cases {

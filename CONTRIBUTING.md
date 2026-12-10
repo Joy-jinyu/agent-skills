@@ -24,4 +24,6 @@ gofmt -l . && go vet ./... && go test ./...
 bash -n ../*.sh
 ```
 
+CI (`.github/workflows/ci.yml`) runs these on every push and pull request to `main`, with `go test -race`, and also runs `bash .github/scripts/check-public.sh` from the repository root. That script fails on a tracked `local.md`, home-directory paths, e-mail addresses other than the commit trailer's, Slack tokens, Slack workspace domains other than `example.slack.com`, and Slack IDs that are not placeholders such as `U0000000001`. It scans tracked files, so run it after `git add` and before pushing.
+
 Tests assert what a user can observe (screen text, stored state, CLI results), not private functions.
