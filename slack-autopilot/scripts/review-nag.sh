@@ -11,6 +11,29 @@ set -u
 scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 declare -A last_sent
 
+# Exactly one review-nag runs per data directory. A new copy records itself in the pid file first (and gives up if it
+# cannot), then stops the copy the file named before. Every loop exits once the file names another copy, which also
+# settles two starts racing each other. A missing or empty file is not a takeover.
+state_dir="${SLACK_AUTOPILOT_HOME:-$HOME/.slack-autopilot}"
+pid_file="$state_dir/review-nag.pid"
+old_pid="$(cat "$pid_file" 2>/dev/null || true)"
+if ! { mkdir -p "$state_dir" && echo "$$" >"$pid_file.$$" && mv -f "$pid_file.$$" "$pid_file"; } 2>/dev/null; then
+  rm -f "$pid_file.$$" 2>/dev/null
+  echo "$(date +%T) cannot write $pid_file; not starting (the previous review-nag keeps running)" >&2
+  exit 1
+fi
+# Only a bash process running a review-nag.sh script counts as a previous copy (not an editor or a pager on the file).
+is_review_nag() {
+  [[ "$(ps -o command= -p "$1" 2>/dev/null)" =~ ^[^[:space:]]*bash[[:space:]]+([^[:space:]]*/)?review-nag\.sh$ ]]
+}
+if [[ "$old_pid" =~ ^[0-9]+$ ]] && [ "$old_pid" != "$$" ] && is_review_nag "$old_pid"; then
+  kill "$old_pid" 2>/dev/null || true
+  echo "$(date +%T) asked the previous review-nag (pid $old_pid) to stop"
+fi
+# A stop request is honored between loops, so a send already under way still reports its result.
+stop_requested=0
+trap 'stop_requested=1' TERM INT
+
 # nag_text prints a notification's text: nag_text <kind> [<id> [<to>]]. It fails on an unknown kind.
 nag_text() {
   bash "$scripts_dir/autopilot.sh" notify message "$@"
@@ -48,6 +71,15 @@ notify() {
 enabled=""
 NAG_EVERY=""
 while true; do
+  if (( stop_requested )); then
+    echo "$(date +%T) stopping"
+    exit 0
+  fi
+  owner="$(cat "$pid_file" 2>/dev/null || true)"
+  if [[ "$owner" =~ ^[0-9]+$ ]] && [ "$owner" != "$$" ]; then
+    echo "$(date +%T) another review-nag (pid $owner) took over; exiting"
+    exit 0
+  fi
   # Auto-send runs every loop whatever the reminder switch says, and so do its result notifications. The possibly-empty
   # field (to) goes last in every TSV read below: read collapses consecutive tabs.
   due_json="$(bash "$scripts_dir/autopilot.sh" autosend due --json)" || true

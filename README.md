@@ -35,7 +35,7 @@ bash slack-autopilot/scripts/autopilot.sh draft list       # list pending drafts
 bash slack-autopilot/scripts/autopilot.sh notify interval 5m
 ```
 
-After updating the skill, restart any open console and `review-nag.sh`: running processes keep the old binary or script.
+After updating the skill, restart any open console (it keeps the old binary); the next `start` replaces `review-nag.sh` with the current version. A copy started before that mechanism existed records no PID, so stop it once by hand.
 
 Run the tests with `cd slack-autopilot/scripts/preview && go test ./...`.
 
