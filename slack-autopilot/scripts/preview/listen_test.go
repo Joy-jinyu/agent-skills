@@ -4,21 +4,22 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
 
 // authOK is what `slackctl auth test` prints on success: pretty JSON over several lines. Fakes print it from
-// $AUTH_OK (set by useFakeAuth) so listen.sh is tested against the real layout.
+// $AUTH_OK (set by newScriptEnv) so listen.sh is tested against the real layout.
 const authOK = "{\n  \"ok\": true,\n  \"user\": \"me\",\n  \"user_id\": \"U0000000001\"\n}"
-
-func useFakeAuth(t *testing.T) { t.Setenv("AUTH_OK", authOK) }
 
 func setListen(t *testing.T, store *Store, state, detail string, pid int, at time.Time) {
 	t.Helper()
@@ -266,42 +267,110 @@ func TestHumanLinePerState(t *testing.T) {
 	}
 }
 
-// buildAutopilot builds the binary where autopilot.sh looks for it under a temp XDG_CACHE_HOME, newer than every
-// source, so the script runs it without rebuilding and never touches the real cache. Skips without bash, jq or go.
-func buildAutopilot(t *testing.T, tmp string) string {
+// autopilotBuild is the binary built once for the whole test run; TestMain removes root.
+var autopilotBuild struct {
+	once  sync.Once
+	root  string
+	cache string
+	err   error
+}
+
+// buildAutopilot returns a temp XDG_CACHE_HOME holding the binary where autopilot.sh looks for it, newer than every
+// source, so the script runs it without rebuilding and never touches the real cache. It is built once and shared
+// (read only); every test keeps its own data directory. Skips without bash, jq or go.
+func buildAutopilot(t *testing.T) string {
 	t.Helper()
 	for _, tool := range []string{"bash", "jq", "go"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s not installed", tool)
 		}
 	}
-	cache := filepath.Join(tmp, "cache")
-	build := exec.Command("go", "build", "-o", filepath.Join(cache, "slack-autopilot", "autopilot"), ".")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
+	b := &autopilotBuild
+	b.once.Do(func() {
+		if b.root, b.err = os.MkdirTemp("", "autopilot-build"); b.err != nil {
+			return
+		}
+		b.cache = filepath.Join(b.root, "cache")
+		build := exec.Command("go", "build", "-o", filepath.Join(b.cache, "slack-autopilot", "autopilot"), ".")
+		if out, err := build.CombinedOutput(); err != nil {
+			b.err = fmt.Errorf("build: %v\n%s", err, out)
+		}
+	})
+	if b.err != nil {
+		t.Fatal(b.err)
 	}
-	return cache
+	return b.cache
+}
+
+// fastListen shortens listen.sh's waits for tests (see the knobs at the top of listen.sh; the production defaults are
+// 5 s retry base, 60 s cap, 5 s watchdog, 3 s task poll).
+var fastListen = []string{
+	"SLACK_AUTOPILOT_LISTEN_RETRY_BASE_MS=100",
+	"SLACK_AUTOPILOT_LISTEN_RETRY_CAP_MS=400",
+	"SLACK_AUTOPILOT_LISTEN_WATCHDOG_MS=200",
+	"SLACK_AUTOPILOT_LISTEN_TASK_POLL_MS=200",
+}
+
+// scriptEnv is one test's listen.sh setup: a temp data directory, the shared binary, and the environment its commands
+// get (never the test process's own, so script tests can run in parallel). Fakes see STATE_DIR (tmp), AP
+// (autopilot.sh) and AUTH_OK.
+type scriptEnv struct {
+	tmp, home, scripts string
+	env                []string
+}
+
+func newScriptEnv(t *testing.T) *scriptEnv {
+	t.Helper()
+	cache := buildAutopilot(t)
+	scripts, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	e := &scriptEnv{tmp: tmp, home: filepath.Join(tmp, "home"), scripts: scripts}
+	e.env = append(os.Environ(), fastListen...)
+	e.set("SLACK_AUTOPILOT_HOME="+e.home, "XDG_CACHE_HOME="+cache, "STATE_DIR="+tmp,
+		"AP="+filepath.Join(scripts, "autopilot.sh"), "AUTH_OK="+authOK)
+	return e
+}
+
+// set adds KEY=value entries; a later entry for the same key wins.
+func (e *scriptEnv) set(kv ...string) { e.env = append(e.env, kv...) }
+
+// fakeSlackctl puts a fake slackctl running script first on this setup's PATH, replacing an earlier fake.
+func (e *scriptEnv) fakeSlackctl(t *testing.T, script string) {
+	t.Helper()
+	e.set("PATH=" + fakeSlackctlPath(t, script))
+}
+
+func (e *scriptEnv) command(name string, args ...string) *exec.Cmd {
+	cmd := exec.Command(name, args...)
+	cmd.Env = e.env
+	return cmd
+}
+
+// waitFor polls cond until it holds or limit passes, and reports whether it held.
+func waitFor(limit time.Duration, cond func() bool) bool {
+	for deadline := time.Now().Add(limit); ; time.Sleep(50 * time.Millisecond) {
+		if cond() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
 }
 
 // TestListenScriptClassifiesOutput runs listen.sh end to end with a fake slackctl: only the message event reaches
 // stdout, and the connection state ends up in the store.
 func TestListenScriptClassifiesOutput(t *testing.T) {
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	cache := buildAutopilot(t, tmp)
-	scripts, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	snap := filepath.Join(tmp, "snapshot.json")
-	t.Setenv("SLACK_AUTOPILOT_HOME", home)
-	t.Setenv("XDG_CACHE_HOME", cache)
-	t.Setenv("AP", filepath.Join(scripts, "autopilot.sh"))
-	t.Setenv("SNAP", snap)
-	useFakeAuth(t)
+	t.Parallel()
+	e := newScriptEnv(t)
+	snap := filepath.Join(e.tmp, "snapshot.json")
+	e.set("SNAP=" + snap)
 
 	dm := `{"type":"message","channel":"D0000000001","user":"U0000000002","ts":"1700000000.000100","text":"hello"}`
-	fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+	e.fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
 echo '{"type":"_connected","at":"2026-01-02T03:00:00Z"}'
 echo '`+dm+`'
 echo '[slackctl listen] 2026-01-02T03:00:01Z connection closed: EOF' >&2
@@ -314,7 +383,7 @@ done
 echo '[slackctl listen] 2026-01-02T03:00:02Z reconnecting in 1s (attempt 1)' >&2
 echo '{"type":"_reconnected","at":"2026-01-02T03:00:03Z"}'
 `)
-	out, err := exec.Command("bash", filepath.Join(scripts, "listen.sh")).Output()
+	out, err := e.command("bash", filepath.Join(e.scripts, "listen.sh")).Output()
 	if err != nil {
 		t.Fatalf("listen.sh: %v", err)
 	}
@@ -333,7 +402,7 @@ echo '{"type":"_reconnected","at":"2026-01-02T03:00:03Z"}'
 		t.Fatalf("while disconnected the store should say so with the stripped message: %s", raw)
 	}
 
-	store, err := openStore(home)
+	store, err := openStore(e.home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,24 +416,20 @@ echo '{"type":"_reconnected","at":"2026-01-02T03:00:03Z"}'
 	}
 }
 
-// runListenScript runs listen.sh with a fake slackctl and temp home and cache; it returns stdout, the exit code and
-// the final listener state.
-func runListenScript(t *testing.T, slackctl string) (string, int, listenStatus) {
+// runListenScript runs listen.sh with a fake slackctl, a fresh scriptEnv and the extra KEY=value entries in env; it
+// returns stdout, the exit code and the final listener state.
+func runListenScript(t *testing.T, slackctl string, env ...string) (string, int, listenStatus) {
 	t.Helper()
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	cache := buildAutopilot(t, tmp)
-	t.Setenv("SLACK_AUTOPILOT_HOME", home)
-	t.Setenv("XDG_CACHE_HOME", cache)
-	t.Setenv("STATE_DIR", tmp)
-	useFakeAuth(t)
-	fakeSlackctl(t, slackctl)
+	e := newScriptEnv(t)
+	e.set(env...)
+	e.fakeSlackctl(t, slackctl)
 
 	// A listen.sh that cannot read the user ID (for example from pretty-printed auth JSON) retries auth test
 	// forever; the deadline turns that into a failure, and SIGTERM lets its EXIT trap stop its children.
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bash", filepath.Join("..", "listen.sh"))
+	cmd.Env = e.env
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	out, err := cmd.Output()
 	if ctx.Err() != nil {
@@ -376,7 +441,7 @@ func runListenScript(t *testing.T, slackctl string) (string, int, listenStatus) 
 	} else if err != nil {
 		t.Fatal(err)
 	}
-	store, err := openStore(home)
+	store, err := openStore(e.home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +450,8 @@ func runListenScript(t *testing.T, slackctl string) (string, int, listenStatus) 
 }
 
 func TestListenScriptAuthFailure(t *testing.T) {
-	for _, auth := range []string{
+	t.Parallel()
+	for i, auth := range []string{
 		`echo 'Error: Slack API error: invalid_auth' >&2; exit 1`,
 		`echo 'Error: no Slack credentials available. Run "agent-slack auth add" or set SLACK_TOKEN' >&2; exit 1`,
 		`echo 'Error: Slack API error: token_expired' >&2; exit 1`,
@@ -395,24 +461,31 @@ func TestListenScriptAuthFailure(t *testing.T) {
 		`echo 'Error: browser auth requires workspace URL' >&2; exit 1`,
 		`echo 'Error: ambiguous selector "acme", matches: https://a.example.slack.com, https://b.example.slack.com' >&2; exit 1`,
 	} {
-		out, code, st := runListenScript(t, `if [ "$1" = auth ]; then `+auth+`; fi
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			out, code, st := runListenScript(t, `if [ "$1" = auth ]; then `+auth+`; fi
 echo should-not-listen`)
-		if code != 1 || out != "" {
-			t.Fatalf("%s: auth failure should exit 1 with no stdout, got %d %q", auth, code, out)
-		}
-		if st.State != listenFailed || !strings.HasPrefix(st.Detail, "slackctl auth test") {
-			t.Fatalf("%s: auth failure should leave failed with its cause (not stopped), got %+v", auth, st)
-		}
+			if code != 1 || out != "" {
+				t.Fatalf("%s: auth failure should exit 1 with no stdout, got %d %q", auth, code, out)
+			}
+			if st.State != listenFailed || !strings.HasPrefix(st.Detail, "slackctl auth test") {
+				t.Fatalf("%s: auth failure should leave failed with its cause (not stopped), got %+v", auth, st)
+			}
+		})
 	}
 }
 
 func TestListenScriptRetriesAuthOnNetworkError(t *testing.T) {
-	for _, first := range []string{
+	t.Parallel()
+	for i, first := range []string{
 		`Error: Post "https://example.invalid/api/auth.test": dial tcp: lookup example.invalid: no such host`,
 		`Error: Slack API error: team_added_to_org`,
 		`Error: Slack API error: ekm_access_denied`,
 	} {
-		retryAuthThenListen(t, first)
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			retryAuthThenListen(t, first)
+		})
 	}
 }
 
@@ -439,33 +512,32 @@ echo '`+dm+`'
 }
 
 func TestListenScriptAuthErrorWhileListening(t *testing.T) {
-	for _, rec := range []string{
+	t.Parallel()
+	for i, rec := range []string{
 		`{"type":"_auth_error","error":"invalid_auth","at":"2026-01-02T03:00:00Z"}`,
 		`{"type":"_connect_error","error":"invalid_auth","at":"2026-01-02T03:00:00Z"}`,
 	} {
-		out, code, st := runListenScript(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			out, code, st := runListenScript(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
 echo '{"type":"_connected"}'
 echo '`+rec+`'
 exit 1`)
-		if out != "" || code == 0 {
-			t.Fatalf("%s: no stdout and a non-zero exit expected, got %d %q", rec, code, out)
-		}
-		if st.State != listenFailed || st.Detail != "invalid_auth" {
-			t.Fatalf("%s: should leave failed, not overwritten by stopped: %+v", rec, st)
-		}
+			if out != "" || code == 0 {
+				t.Fatalf("%s: no stdout and a non-zero exit expected, got %d %q", rec, code, out)
+			}
+			if st.State != listenFailed || st.Detail != "invalid_auth" {
+				t.Fatalf("%s: should leave failed, not overwritten by stopped: %+v", rec, st)
+			}
+		})
 	}
 }
 
 // TestListenScriptRtmConnectFailedAndErrorExit: an rtm.connect failure reads as disconnected with its message, and
 // when slackctl then exits on its own with an error, its last log line is kept as the stopped state's detail.
 func TestListenScriptRtmConnectFailedAndErrorExit(t *testing.T) {
-	scripts, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("AP", filepath.Join(scripts, "autopilot.sh"))
+	t.Parallel()
 	snap := filepath.Join(t.TempDir(), "snap.json")
-	t.Setenv("SNAP", snap)
 	out, code, st := runListenScript(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
 echo '{"type":"_connected"}'
 echo '[slackctl listen] 2026-01-02T03:00:01Z rtm.connect failed: dial tcp: lookup example.invalid: no such host' >&2
@@ -477,7 +549,7 @@ while [ $i -lt 100 ]; do
 done
 echo 'noise without the slackctl prefix: connection closed: not a drop' >&2
 echo '[slackctl listen] 2026-01-02T03:00:02Z write stdout: broken pipe' >&2
-exit 3`)
+exit 3`, "SNAP="+snap)
 	var mid listenStatus
 	raw, _ := os.ReadFile(snap)
 	if json.Unmarshal(raw, &mid) != nil || mid.State != listenDisconnected || mid.Detail != "rtm.connect failed: dial tcp: lookup example.invalid: no such host" {
@@ -493,10 +565,11 @@ exit 3`)
 
 // TestListenScriptMissingTools: without slackctl or jq on PATH the script fails at once instead of retrying.
 func TestListenScriptMissingTools(t *testing.T) {
+	t.Parallel()
 	for _, missing := range []string{"slackctl", "jq"} {
 		tmp := t.TempDir()
 		home := filepath.Join(tmp, "home")
-		cache := buildAutopilot(t, tmp)
+		cache := buildAutopilot(t)
 		bin := filepath.Join(tmp, "bin")
 		if err := os.MkdirAll(bin, 0o755); err != nil {
 			t.Fatal(err)
@@ -635,14 +708,8 @@ func TestPidAliveNeedsListenScript(t *testing.T) {
 }
 
 func TestListenScriptRecordsReconnectOnlyDrop(t *testing.T) {
-	tmp := t.TempDir()
-	snap := filepath.Join(tmp, "snapshot.json")
-	t.Setenv("SNAP", snap)
-	scripts, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("AP", filepath.Join(scripts, "autopilot.sh"))
+	t.Parallel()
+	snap := filepath.Join(t.TempDir(), "snapshot.json")
 	_, _, st := runListenScript(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
 echo '{"type":"_connected"}'
 echo '[slackctl listen] 2026-01-02T03:00:01Z reconnecting in 1s (attempt 1)' >&2
@@ -653,7 +720,7 @@ while [ $i -lt 100 ]; do
   sleep 0.1; i=$((i+1))
 done
 echo '{"type":"_reconnected"}'
-`)
+`, "SNAP="+snap)
 	var mid listenStatus
 	raw, _ := os.ReadFile(snap)
 	if json.Unmarshal(raw, &mid) != nil || mid.State != listenDisconnected || mid.Detail != "reconnecting in 1s (attempt 1)" {
@@ -735,6 +802,7 @@ type liveListen struct {
 	done    chan error
 	out     *strings.Builder
 	home    string
+	tmp     string // STATE_DIR for the fake
 	slack   int    // the fake slackctl
 	jq      int    // the classifier
 	writer  int    // the state writer (stdin is the states FIFO)
@@ -763,18 +831,14 @@ func startListening(t *testing.T, sh, script string) *liveListen {
 	if _, err := exec.LookPath("lsof"); err != nil {
 		t.Skip("lsof not installed")
 	}
-	tmp := t.TempDir()
-	l := &liveListen{home: filepath.Join(tmp, "home"), done: make(chan error, 1), out: &strings.Builder{}}
-	cache := buildAutopilot(t, tmp)
-	t.Setenv("SLACK_AUTOPILOT_HOME", l.home)
-	t.Setenv("XDG_CACHE_HOME", cache)
-	t.Setenv("STATE_DIR", tmp)
-	useFakeAuth(t)
-	fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+	e := newScriptEnv(t)
+	tmp := e.tmp
+	l := &liveListen{home: e.home, tmp: tmp, done: make(chan error, 1), out: &strings.Builder{}}
+	e.fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
 echo $$ > "$STATE_DIR/slackctl.pid"
 echo '{"type":"_connected"}'
 `+script)
-	l.cmd = exec.Command(sh, filepath.Join("..", "listen.sh"))
+	l.cmd = e.command(sh, filepath.Join("..", "listen.sh"))
 	l.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	l.cmd.Stdout = l.out
 	if err := l.cmd.Start(); err != nil {
@@ -855,6 +919,7 @@ func (l *liveListen) state(t *testing.T) listenStatus {
 // listen.sh alone, must stop the fake slackctl, jq, the writer, the loop and the task poller, remove the FIFO
 // directory, and leave the state stopped.
 func TestListenScriptStopsItsChildrenOnSignal(t *testing.T) {
+	t.Parallel()
 	shells := []string{"bash"}
 	if _, err := os.Stat("/bin/bash"); err == nil {
 		shells = append(shells, "/bin/bash")
@@ -862,6 +927,7 @@ func TestListenScriptStopsItsChildrenOnSignal(t *testing.T) {
 	for _, sh := range shells {
 		for _, sig := range []string{"INT to group", "TERM to pid", "HUP to pid"} {
 			t.Run(sh+"/"+sig, func(t *testing.T) {
+				t.Parallel()
 				l := startListening(t, sh, "exec sleep 60\n")
 				if _, err := os.Stat(l.workDir); err != nil {
 					t.Fatalf("FIFO directory should exist while running: %v", err)
@@ -892,6 +958,7 @@ func TestListenScriptStopsItsChildrenOnSignal(t *testing.T) {
 // TestListenScriptKeepsDeliveringWhenWriterDies: with the state writer gone, state writes are dropped but every
 // message still reaches stdout, and the script ends normally.
 func TestListenScriptKeepsDeliveringWhenWriterDies(t *testing.T) {
+	t.Parallel()
 	l := startListening(t, "bash", `while [ ! -e "$STATE_DIR/go" ]; do sleep 0.1; done
 echo '{"type":"message","channel":"D0000000001","user":"U0000000002","ts":"1.1","text":"first"}'
 echo '[slackctl listen] 2026-01-02T03:00:01Z connection closed: EOF' >&2
@@ -901,10 +968,8 @@ echo '{"type":"message","channel":"D0000000001","user":"U0000000002","ts":"1.2",
 	if err := syscall.Kill(l.writer, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 50 && !processGone(l.writer); i++ {
-		time.Sleep(100 * time.Millisecond)
-	}
-	if err := os.WriteFile(filepath.Join(os.Getenv("STATE_DIR"), "go"), nil, 0o644); err != nil {
+	waitFor(5*time.Second, func() bool { return processGone(l.writer) })
+	if err := os.WriteFile(filepath.Join(l.tmp, "go"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if code := l.wait(t); code != 0 {
@@ -951,17 +1016,12 @@ func TestDeadListenerWritesAreIgnored(t *testing.T) {
 // TestListenScriptExitsWhenStdoutGoes: when the monitor reading stdout goes away, listen.sh ends within seconds and
 // leaves none of its children behind.
 func TestListenScriptExitsWhenStdoutGoes(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("lsof"); err != nil {
 		t.Skip("lsof not installed")
 	}
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	cache := buildAutopilot(t, tmp)
-	t.Setenv("SLACK_AUTOPILOT_HOME", home)
-	t.Setenv("XDG_CACHE_HOME", cache)
-	t.Setenv("STATE_DIR", tmp)
-	useFakeAuth(t)
-	fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+	e := newScriptEnv(t)
+	e.fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
 echo $$ > "$STATE_DIR/slackctl.pid"
 echo '{"type":"_connected"}'
 while :; do
@@ -969,7 +1029,7 @@ while :; do
   sleep 0.2
 done
 `)
-	cmd := exec.Command("bash", filepath.Join("..", "listen.sh"))
+	cmd := e.command("bash", filepath.Join("..", "listen.sh"))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdout, w, err := os.Pipe()
 	if err != nil {
@@ -999,10 +1059,7 @@ done
 		t.Fatal("listen.sh kept running after its stdout went away")
 	}
 	for _, p := range kids {
-		for i := 0; i < 50 && !processGone(p); i++ {
-			time.Sleep(100 * time.Millisecond)
-		}
-		if !processGone(p) {
+		if !waitFor(5*time.Second, func() bool { return processGone(p) }) {
 			out, _ := exec.Command("ps", "-o", "pid=,command=", "-p", strconv.Itoa(p)).Output()
 			t.Fatalf("child %d still running: %s", p, out)
 		}
@@ -1012,6 +1069,7 @@ done
 // TestWatchdogStopsChildrenWhenListenerIsKilled: SIGKILL on listen.sh alone (no trap runs) must not leave slackctl,
 // jq, the writer, the loop or the task poller running; the watchdog stops them within seconds.
 func TestWatchdogStopsChildrenWhenListenerIsKilled(t *testing.T) {
+	t.Parallel()
 	l := startListening(t, "bash", "exec sleep 60\n")
 	all := descendants(t, l.cmd.Process.Pid)
 	if err := syscall.Kill(l.cmd.Process.Pid, syscall.SIGKILL); err != nil {
@@ -1024,13 +1082,10 @@ func TestWatchdogStopsChildrenWhenListenerIsKilled(t *testing.T) {
 // TestWatchdogEndsListenerWhenItsParentIsGone: when the process that started listen.sh dies (nobody reads its
 // events), listen.sh ends through its trap and writes stopped, even with no traffic.
 func TestWatchdogEndsListenerWhenItsParentIsGone(t *testing.T) {
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	cache := buildAutopilot(t, tmp)
-	t.Setenv("SLACK_AUTOPILOT_HOME", home)
-	t.Setenv("XDG_CACHE_HOME", cache)
-	useFakeAuth(t)
-	fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+	t.Parallel()
+	e := newScriptEnv(t)
+	home := e.home
+	e.fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
 echo '{"type":"_connected"}'
 exec sleep 60
 `)
@@ -1039,7 +1094,7 @@ exec sleep 60
 		t.Fatal(err)
 	}
 	// The trailing true keeps sh from exec'ing bash, so sh stays listen.sh's parent.
-	parent := exec.Command("sh", "-c", `bash "$0" >/dev/null; true`, script)
+	parent := e.command("sh", "-c", `bash "$0" >/dev/null; true`, script)
 	parent.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := parent.Start(); err != nil {
 		t.Fatal(err)
@@ -1048,31 +1103,31 @@ exec sleep 60
 
 	var listener int
 	var kids []int
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		if c := childPIDs(t, parent.Process.Pid); len(c) == 1 {
-			listener = c[0]
-			if store, err := openStore(home); err == nil {
-				st, _ := store.ListenStatus()
-				store.Close()
-				if st.State == listenConnected {
-					kids = childPIDs(t, listener)
-					break
-				}
-			}
+	waitFor(30*time.Second, func() bool {
+		c := childPIDs(t, parent.Process.Pid)
+		if len(c) != 1 {
+			return false
 		}
-		time.Sleep(100 * time.Millisecond)
-	}
+		listener = c[0]
+		store, err := openStore(home)
+		if err != nil {
+			return false
+		}
+		st, _ := store.ListenStatus()
+		store.Close()
+		if st.State != listenConnected {
+			return false
+		}
+		kids = childPIDs(t, listener)
+		return true
+	})
 	if listener == 0 || len(kids) < 5 {
 		t.Fatalf("listen.sh did not connect with its children: listener %d, children %v", listener, kids)
 	}
 	_ = parent.Process.Kill()
 	_ = parent.Wait()
 	for _, p := range append([]int{listener}, kids...) {
-		for i := 0; i < 150 && !processGone(p); i++ {
-			time.Sleep(100 * time.Millisecond)
-		}
-		if !processGone(p) {
+		if !waitFor(15*time.Second, func() bool { return processGone(p) }) {
 			out, _ := exec.Command("ps", "-o", "pid=,command=", "-p", strconv.Itoa(p)).Output()
 			t.Fatalf("%d still running after the parent died: %s", p, out)
 		}
@@ -1143,20 +1198,12 @@ func TestStoppedShowsItsReason(t *testing.T) {
 }
 
 // TestListenScriptPrintsTaskRequests: a task queued from the console reaches stdout once as an autopilot_task line,
-// beside the message events; a task added while listening follows within a few seconds; a restarted listener prints
+// beside the message events; a task added while listening follows within a few polls; a restarted listener prints
 // the tasks still queued again.
 func TestListenScriptPrintsTaskRequests(t *testing.T) {
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	cache := buildAutopilot(t, tmp)
-	scripts, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SLACK_AUTOPILOT_HOME", home)
-	t.Setenv("XDG_CACHE_HOME", cache)
-	t.Setenv("AP", filepath.Join(scripts, "autopilot.sh"))
-	useFakeAuth(t)
+	t.Parallel()
+	e := newScriptEnv(t)
+	home := e.home
 	store, err := openStore(home)
 	if err != nil {
 		t.Fatal(err)
@@ -1166,19 +1213,20 @@ func TestListenScriptPrintsTaskRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.Close()
-	t.Setenv("SECOND", second.ID)
+	e.set("SECOND=" + second.ID)
 
-	// Long enough for several polls after each task, so a repeat would show.
-	fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+	// Long enough for several polls (200 ms, fastListen) after each task, so a repeat would show; the 4 s after the
+	// second add leaves room for a slow `task add` on a loaded machine before the message line.
+	e.fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
 echo '{"type":"_connected"}'
-sleep 4
+sleep 1
 bash "$AP" task add "$SECOND" >/dev/null
-sleep 7
+sleep 4
 echo '{"type":"message","channel":"D0000000001","user":"U0000000002","ts":"1.1","text":"hello"}'
 sleep 1
 `)
 	run := func() []string {
-		out, err := exec.Command("bash", filepath.Join(scripts, "listen.sh")).Output()
+		out, err := e.command("bash", filepath.Join(e.scripts, "listen.sh")).Output()
 		if err != nil {
 			t.Fatalf("listen.sh: %v", err)
 		}
@@ -1201,32 +1249,13 @@ sleep 1
 		t.Fatal(err)
 	}
 	store.Close()
-	fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+	e.fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
 echo '{"type":"_connected"}'
-sleep 7
+sleep 2
 `)
 	if lines := run(); len(lines) != 1 || lines[0] != task("2", second.ID, "") {
 		t.Fatalf("a restart prints the still-queued task once, got:\n%s", strings.Join(lines, "\n"))
 	}
-}
-
-// listenEnv points listen.sh at a temp home and cache with a prebuilt binary and returns the home and the scripts
-// directory; AP is autopilot.sh for fake slackctl scripts.
-func listenEnv(t *testing.T) (home, scripts string) {
-	t.Helper()
-	tmp := t.TempDir()
-	home = filepath.Join(tmp, "home")
-	cache := buildAutopilot(t, tmp)
-	scripts, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SLACK_AUTOPILOT_HOME", home)
-	t.Setenv("XDG_CACHE_HOME", cache)
-	t.Setenv("AP", filepath.Join(scripts, "autopilot.sh"))
-	t.Setenv("STATE_DIR", tmp)
-	useFakeAuth(t)
-	return home, scripts
 }
 
 // TestListenStdoutLinesNeverMix: long (5 KB) message lines stream while many task requests are printed, and stdout
@@ -1234,8 +1263,9 @@ func listenEnv(t *testing.T) (home, scripts string) {
 // event. Two processes writing one pipe mix such lines (writes are atomic only up to 512 bytes on macOS); listen.sh
 // has a single writer.
 func TestListenStdoutLinesNeverMix(t *testing.T) {
-	home, scripts := listenEnv(t)
-	store, err := openStore(home)
+	t.Parallel()
+	e := newScriptEnv(t)
+	store, err := openStore(e.home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1247,7 +1277,7 @@ func TestListenStdoutLinesNeverMix(t *testing.T) {
 	const messages = 300
 	// The tasks are added from here, not from the fake: a shell whose background child exits while it writes into a
 	// full pipe gets EINTR and cuts its line (real slackctl, a Go program, retries).
-	fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+	e.fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
 echo '{"type":"_connected"}'
 big=$(head -c 5000 /dev/zero | tr '\0' 'x')
 i=0
@@ -1256,9 +1286,9 @@ while [ $i -lt `+strconv.Itoa(messages)+` ]; do
   i=$((i+1))
   [ $((i % 10)) -eq 0 ] && sleep 0.2
 done
-sleep 4
+sleep 1
 `)
-	cmd := exec.Command("bash", filepath.Join(scripts, "listen.sh"))
+	cmd := e.command("bash", filepath.Join(e.scripts, "listen.sh"))
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -1326,8 +1356,9 @@ sleep 4
 // TestListenDeliversTasksWhileAuthRetries: task requests do not wait for Slack; and the relay printing them stops
 // with the listener.
 func TestListenDeliversTasksWhileAuthRetries(t *testing.T) {
-	home, scripts := listenEnv(t)
-	store, err := openStore(home)
+	t.Parallel()
+	e := newScriptEnv(t)
+	store, err := openStore(e.home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1336,9 +1367,9 @@ func TestListenDeliversTasksWhileAuthRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.Close()
-	fakeSlackctl(t, `echo 'Error: dial tcp: lookup slack.com: no such host' >&2; exit 1`)
+	e.fakeSlackctl(t, `echo 'Error: dial tcp: lookup slack.com: no such host' >&2; exit 1`)
 
-	cmd := exec.Command("bash", filepath.Join(scripts, "listen.sh"))
+	cmd := e.command("bash", filepath.Join(e.scripts, "listen.sh"))
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -1371,10 +1402,7 @@ func TestListenDeliversTasksWhileAuthRetries(t *testing.T) {
 	}
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	_ = cmd.Wait()
-	for i := 0; i < 50 && !processGone(relay); i++ {
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !processGone(relay) {
+	if !waitFor(5*time.Second, func() bool { return processGone(relay) }) {
 		t.Fatal("the relay outlived listen.sh")
 	}
 }
@@ -1382,8 +1410,9 @@ func TestListenDeliversTasksWhileAuthRetries(t *testing.T) {
 // TestRelayPollErrorsGoToTheLog: a database the relay cannot read never reaches stdout or stderr; the error goes to
 // listen.log once, and message lines still pass.
 func TestRelayPollErrorsGoToTheLog(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
-	cache := buildAutopilot(t, tmp)
+	cache := buildAutopilot(t)
 	home := filepath.Join(tmp, "home")
 	if err := os.MkdirAll(filepath.Join(home, "autopilot.db"), 0o755); err != nil { // a directory: the store cannot open
 		t.Fatal(err)
@@ -1393,8 +1422,9 @@ func TestRelayPollErrorsGoToTheLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	listener := startFakeListener(t)
+	const poll = 50 * time.Millisecond
 	cmd := exec.Command(filepath.Join(cache, "slack-autopilot", "autopilot"), "listen", "relay", "--home", home,
-		"--from", fifo, "--listener", strconv.Itoa(listener.Process.Pid))
+		"--from", fifo, "--listener", strconv.Itoa(listener.Process.Pid), "--poll", poll.String())
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Start(); err != nil {
@@ -1404,7 +1434,14 @@ func TestRelayPollErrorsGoToTheLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(2 * taskPollEvery) // several failing polls
+	logged := func() bool {
+		raw, _ := os.ReadFile(filepath.Join(home, relayLogName))
+		return strings.Contains(string(raw), "task poll:")
+	}
+	if !waitFor(10*time.Second, logged) {
+		t.Fatal("the failing poll was not logged")
+	}
+	time.Sleep(10 * poll) // several more failing polls
 	_, _ = w.WriteString("{\"kind\":\"REPLY_OK\"}\n")
 	_ = w.Close()
 	if err := cmd.Wait(); err != nil {
@@ -1422,8 +1459,9 @@ func TestRelayPollErrorsGoToTheLog(t *testing.T) {
 // TestRelayMarksTaskOnlyAfterWriting: with stdout gone the task line is not written, so the task stays unemitted
 // (the next listener prints it), and the relay stops its listener.
 func TestRelayMarksTaskOnlyAfterWriting(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
-	cache := buildAutopilot(t, tmp)
+	cache := buildAutopilot(t)
 	home := filepath.Join(tmp, "home")
 	store, err := openStore(home)
 	if err != nil {
@@ -1512,32 +1550,51 @@ func waitListenExit(t *testing.T, cmd *exec.Cmd, home string, limit time.Duratio
 // TestListenFailsWhenTheRelayDoesNotStart: a relay that exits at once (failed build, bad flag) must not leave
 // listen.sh waiting forever on its FIFO: it ends within the watchdog interval, failed, with nothing left running.
 func TestListenFailsWhenTheRelayDoesNotStart(t *testing.T) {
-	home, scripts := listenEnv(t)
-	script := fakeRelayScripts(t, scripts, "exit 2")
-	fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+	t.Parallel()
+	e := newScriptEnv(t)
+	// A watchdog slow enough that the children can usually be listed with slackctl among them before it ends the
+	// script.
+	e.set("SLACK_AUTOPILOT_LISTEN_WATCHDOG_MS=3000")
+	script := fakeRelayScripts(t, e.scripts, "exit 2")
+	e.fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+echo $$ > "$STATE_DIR/slackctl.pid"
 echo '{"type":"_connected"}'
 exec sleep 60
 `)
-	cmd := exec.Command("bash", script)
+	cmd := e.command("bash", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
-	time.Sleep(time.Second)
-	all := descendants(t, cmd.Process.Pid)
-	start := time.Now()
-	st := waitListenExit(t, cmd, home, 15*time.Second)
+	// The last list taken while listen.sh had children: once slackctl is among them, or when they are all gone
+	// (the watchdog came first on a slow machine).
+	var all []int
+	if !waitFor(10*time.Second, func() bool {
+		raw, _ := os.ReadFile(filepath.Join(e.tmp, "slackctl.pid"))
+		slack, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+		now := descendants(t, cmd.Process.Pid)
+		if len(now) == 0 {
+			return len(all) > 0
+		}
+		all = now
+		return slack > 0 && slices.Contains(all, slack)
+	}) {
+		t.Fatalf("listen.sh did not start its children: %v", all)
+	}
+	st := waitListenExit(t, cmd, e.home, 15*time.Second)
 	if st.State != listenFailed || !strings.Contains(st.Detail, "relay") {
 		t.Fatalf("want failed with the relay named, got %+v", st)
 	}
 	mustAllGo(t, all, 5*time.Second)
-	t.Logf("listen.sh ended %.1fs after its start, state %s: %s", time.Since(start).Seconds()+1, st.State, st.Detail)
+	t.Logf("listen.sh ended %.1fs after its start, state %s: %s", time.Since(start).Seconds(), st.State, st.Detail)
 }
 
 // TestListenFailsWhenTheRelayDies: the relay killed mid-run ends listen.sh within the watchdog interval with the
 // state failed, without waiting for the next Slack message; nothing is left running.
 func TestListenFailsWhenTheRelayDies(t *testing.T) {
+	t.Parallel()
 	l := startListening(t, "bash", "exec sleep 60\n")
 	var relay int
 	for _, c := range l.helpers {
@@ -1566,19 +1623,21 @@ func TestListenFailsWhenTheRelayDies(t *testing.T) {
 // TestWatchdogEndsListenerWhenParentGoesDuringAuthRetry: while auth test keeps failing, the parent's death still
 // ends listen.sh and its relay.
 func TestWatchdogEndsListenerWhenParentGoesDuringAuthRetry(t *testing.T) {
-	home, scripts := listenEnv(t)
-	fakeSlackctl(t, `echo 'Error: dial tcp: lookup slack.com: no such host' >&2; exit 1`)
-	parent := exec.Command("sh", "-c", `bash "$0" >/dev/null; true`, filepath.Join(scripts, "listen.sh"))
+	t.Parallel()
+	e := newScriptEnv(t)
+	home := e.home
+	e.fakeSlackctl(t, `echo 'Error: dial tcp: lookup slack.com: no such host' >&2; exit 1`)
+	parent := e.command("sh", "-c", `bash "$0" >/dev/null; true`, filepath.Join(e.scripts, "listen.sh"))
 	parent.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := parent.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = syscall.Kill(-parent.Process.Pid, syscall.SIGKILL) })
 	var all []int
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline) && len(all) < 3; {
-		time.Sleep(200 * time.Millisecond)
+	waitFor(20*time.Second, func() bool {
 		all = descendants(t, parent.Process.Pid)
-	}
+		return len(all) >= 3
+	})
 	if len(all) < 3 {
 		t.Fatalf("listen.sh did not start its relay and watchdog: %v", all)
 	}

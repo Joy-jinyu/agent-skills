@@ -336,11 +336,17 @@ func TestNotifySettingsChangedElsewhereAreReflected(t *testing.T) {
 
 func fakeSlackctl(t *testing.T, script string) {
 	t.Helper()
+	t.Setenv("PATH", fakeSlackctlPath(t, script))
+}
+
+// fakeSlackctlPath writes a fake slackctl running script and returns a PATH value that finds it first.
+func fakeSlackctlPath(t *testing.T, script string) string {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "slackctl"), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return dir + string(os.PathListSeparator) + os.Getenv("PATH")
 }
 
 func TestSendDraftIgnoresStderrWarnings(t *testing.T) {

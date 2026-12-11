@@ -22,6 +22,10 @@
 # Works with macOS /bin/bash 3.2: every stage is a background job on a FIFO (no process substitution or coproc),
 # so on exit, SIGTERM or SIGHUP the script stops exactly the processes it started. Ctrl-C works in the foreground or
 # as a signal to the process group; as a background job of a non-interactive shell it ignores SIGINT, like any job.
+# Test and tuning knobs (whole milliseconds; unset means the default): SLACK_AUTOPILOT_LISTEN_RETRY_BASE_MS (first
+# auth test retry delay, 5000, doubled per retry) and SLACK_AUTOPILOT_LISTEN_RETRY_CAP_MS (its ceiling, 60000),
+# SLACK_AUTOPILOT_LISTEN_WATCHDOG_MS (watchdog interval, 5000), SLACK_AUTOPILOT_LISTEN_TASK_POLL_MS (the relay's task
+# poll interval; its own default, 3000, when unset).
 
 scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 pid=$$
@@ -78,6 +82,25 @@ for tool in slackctl jq; do
   fi
 done
 
+# knob_ms prints a knob's value (default $2 when unset); anything but a positive whole number fails the listener.
+knob_ms() {
+  local v="${!1:-$2}"
+  if [[ -n "$v" && ! "$v" =~ ^[1-9][0-9]*$ ]]; then
+    write_state failed "$1 must be a whole number of milliseconds, got $v"
+    exit 1
+  fi
+  printf '%s' "$v"
+}
+
+# seconds prints milliseconds as seconds for sleep (1500 → 1.500).
+seconds() { printf '%d.%03d' $(($1 / 1000)) $(($1 % 1000)); }
+
+retry_base_ms="$(knob_ms SLACK_AUTOPILOT_LISTEN_RETRY_BASE_MS 5000)" || exit 1
+retry_cap_ms="$(knob_ms SLACK_AUTOPILOT_LISTEN_RETRY_CAP_MS 60000)" || exit 1
+watchdog_ms="$(knob_ms SLACK_AUTOPILOT_LISTEN_WATCHDOG_MS 5000)" || exit 1
+watchdog_every="$(seconds "$watchdog_ms")"
+task_poll_ms="$(knob_ms SLACK_AUTOPILOT_LISTEN_TASK_POLL_MS "")" || exit 1
+
 # Replaces whatever the previous run left (stopped, failed) and builds the autopilot binary before messages flow.
 write_state disconnected starting
 
@@ -85,7 +108,8 @@ write_state disconnected starting
 # when the message loop closes its FIFO or this script is gone; its poll errors go to listen.log in the data
 # directory, never to stdout or stderr.
 mkfifo "$work_dir/out"
-bash "$scripts_dir/autopilot.sh" listen relay --from "$work_dir/out" --listener "$pid" 2>/dev/null &
+bash "$scripts_dir/autopilot.sh" listen relay --from "$work_dir/out" --listener "$pid" \
+  ${task_poll_ms:+--poll "${task_poll_ms}ms"} 2>/dev/null &
 relay_pid=$!
 track "$relay_pid"
 
@@ -98,7 +122,7 @@ track "$relay_pid"
 (
   trap 'kill "$sleep_pid" 2>/dev/null; exit 0' TERM
   while :; do
-    sleep 5 &
+    sleep "$watchdog_every" &
     sleep_pid=$!
     wait "$sleep_pid"
     if ! ps -p "$pid" >/dev/null 2>&1; then
@@ -123,7 +147,7 @@ child_pids+=("$watchdog_pid")
 # treats as final (internal/listen/runner.go, plus enterprise_is_restricted) and its credential and setup errors
 # (internal/auth/resolver.go, store.go; internal/slack/client.go). Every other error is retried with backoff.
 auth_fatal='Slack API error: (invalid_auth|not_authed|token_revoked|token_expired|account_inactive|enterprise_is_restricted)|no Slack credentials|no workspace matches|ambiguous selector|credentials\.json|failed to parse credentials|browser auth requires workspace URL'
-delay=5
+delay=$retry_base_ms
 while :; do
   auth_out="$(slackctl auth test 2>"$work_dir/auth.err")"
   auth_err="$(cat "$work_dir/auth.err")"
@@ -135,11 +159,11 @@ while :; do
     exit 1
   fi
   write_state disconnected "slackctl auth test: ${auth_text:-no output}"
-  sleep "$delay" &
+  sleep "$(seconds "$delay")" &
   auth_sleep=$!
   wait "$auth_sleep"
   auth_sleep=""
-  delay=$((delay * 2 > 60 ? 60 : delay * 2))
+  delay=$((delay * 2 > retry_cap_ms ? retry_cap_ms : delay * 2))
 done
 
 mkfifo "$work_dir/states" "$work_dir/raw" "$work_dir/events"

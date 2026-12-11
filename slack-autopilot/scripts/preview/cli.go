@@ -101,7 +101,7 @@ Commands:
                         Record the listener state (written by listen.sh)
   listen checked --at <UTC>|--clear
                         Record the end of the last catch-up, or forget it on a deliberate stop
-  listen relay --from <fifo> --listener <pid>
+  listen relay --from <fifo> --listener <pid> [--poll <duration>]
                         listen.sh's only stdout writer: message lines plus autopilot_task lines
   task add <draft-id> [--note TEXT]
                         Hand a pending draft's task to the agent (refused while one is in progress)

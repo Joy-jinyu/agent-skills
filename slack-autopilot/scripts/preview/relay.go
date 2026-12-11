@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// taskPollEvery is how often the relay looks for task requests from the console.
+// taskPollEvery is how often the relay looks for task requests from the console, unless --poll says otherwise.
 const taskPollEvery = 3 * time.Second
 
 // relayLogName is the file under the data directory where the relay notes task poll errors, once per distinct error;
@@ -30,11 +30,12 @@ func runListenRelay(root string, args []string) int {
 	homeFlag := fs.String("home", root, "autopilot data directory")
 	from := fs.String("from", "", "FIFO the message loop writes its lines to")
 	listener := fs.Int("listener", 0, "pid of listen.sh")
+	poll := fs.Duration("poll", taskPollEvery, "task poll interval")
 	if _, err := parseFlagsAnyOrder(fs, args); err != nil {
 		return 2
 	}
-	if *from == "" || *listener <= 0 {
-		fmt.Fprintln(os.Stderr, "usage: autopilot listen relay --from <fifo> --listener <pid>")
+	if *from == "" || *listener <= 0 || *poll <= 0 {
+		fmt.Fprintln(os.Stderr, "usage: autopilot listen relay --from <fifo> --listener <pid> [--poll <duration>]")
 		return 2
 	}
 	// A closed stdout must be an error to handle, not a silent SIGPIPE death that leaves the listener running.
@@ -45,7 +46,7 @@ func runListenRelay(root string, args []string) int {
 	lines := make(chan string)
 	go readLines(*from, lines, func(err error) { appendRelayLog(r.root, err.Error()) })
 
-	ticker := time.NewTicker(taskPollEvery)
+	ticker := time.NewTicker(*poll)
 	defer ticker.Stop()
 	if !r.pollTasks() {
 		return 1
