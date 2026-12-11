@@ -12,7 +12,9 @@ set -u
 scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 src="$scripts_dir/notifier"
 app="${SLACK_AUTOPILOT_NOTIFIER_APP:-$HOME/Applications/SlackReview.app}"
-bundle_id="local.slack-autopilot.notifier"
+# Notification Center caches an app's icon by bundle id, and early prototypes used local.slack-autopilot.notifier with
+# a different icon; a new id makes macOS read the current one. Changing it again asks the user for permission again.
+bundle_id="local.slack-autopilot.reminders"
 lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 display_name() {
@@ -26,12 +28,12 @@ available() {
     && command -v codesign >/dev/null 2>&1 && command -v plutil >/dev/null 2>&1
 }
 
-# build_key identifies what a build is made from (the sources' mtimes and the display name), so a failed build is not
+# build_key identifies what a build is made from (the sources' mtimes, the bundle id and the display name), so a failed build is not
 # retried on every send: it is retried only once the sources or the name change.
 build_key() {
   local f
   for f in "$src"/*.swift; do stat -f '%m' "$f"; done
-  printf '%s' "$1"
+  printf '%s %s' "$bundle_id" "$1"
 }
 
 needs_build() {
@@ -40,6 +42,7 @@ needs_build() {
   for f in "$src"/*.swift; do
     [ "$f" -nt "$bin" ] && return 0
   done
+  [ "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null)" != "$bundle_id" ] && return 0
   [ "$(plutil -extract CFBundleDisplayName raw -o - "$app/Contents/Info.plist" 2>/dev/null)" != "$1" ]
 }
 
