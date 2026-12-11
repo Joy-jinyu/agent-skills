@@ -71,6 +71,8 @@ type Draft struct {
 	claimToken   string // owner of the current claim; never shown
 	// channelName is Meta.Channel's name from channel_names, without "#"; empty until looked up. Not in JSON.
 	channelName string
+	// Task is the draft's latest task (see tasks.go); nil when it never had one.
+	Task *DraftTask `json:"task,omitempty"`
 }
 
 type boxCounts struct {
@@ -155,7 +157,10 @@ CREATE TABLE IF NOT EXISTS app_state (
 	if _, err := s.db.Exec(ddl); err != nil {
 		return err
 	}
-	return ensureAutosendSchema(s.db)
+	if err := ensureAutosendSchema(s.db); err != nil {
+		return err
+	}
+	return ensureTaskSchema(s.db)
 }
 
 const timestampLayout = "2006-01-02 15:04:05"
@@ -457,7 +462,7 @@ const draftColumns = `id, seq, topic, recipient, channel, thread_ts, source,
 	context, evidence, body, status, sent_ts, sent_at,
 	created_at, updated_at, legacy_file,
 	recipient_user, auto_send_at, auto_send_cancelled, claimed_at, claim_token, question,
-	COALESCE((SELECT name FROM channel_names WHERE channel_names.id = drafts.channel), '')`
+	COALESCE((SELECT name FROM channel_names WHERE channel_names.id = drafts.channel), ''),` + draftTaskColumns
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -465,13 +470,18 @@ type rowScanner interface {
 
 func scanDraft(r rowScanner) (Draft, error) {
 	var d Draft
+	var task DraftTask
 	err := r.Scan(
 		&d.ID, &d.Seq, &d.Topic, &d.Meta.To, &d.Meta.Channel, &d.Meta.ThreadTS, &d.Meta.Source,
 		&d.Context, &d.Evidence, &d.Body, &d.Status, &d.SentTS, &d.SentAt,
 		&d.Meta.Created, &d.UpdatedAt, &d.LegacyFile,
 		&d.Meta.RecipientUser, &d.AutoSendAt, &d.AutoSendCancelled, &d.ClaimedAt, &d.claimToken, &d.Question,
-		&d.channelName,
+		&d.channelName, &task.ID, &task.Status, &task.Summary, &task.Note, &task.UpdatedAt,
 	)
+	if task.ID > 0 {
+		task.Stale = task.stale(time.Now())
+		d.Task = &task
+	}
 	d.SendingStuck = sendingStuck(d, time.Now())
 	d.Meta.ID = d.ID
 	return d, err

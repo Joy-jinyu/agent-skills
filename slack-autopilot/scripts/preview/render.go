@@ -229,23 +229,24 @@ func shortTime(d Draft) string {
 }
 
 // formatDraftView is the body viewport: the message being answered quoted above the reply. Older drafts without
-// it quote the context instead; with neither, the reply stands alone.
+// it quote the context instead; with neither, the reply stands alone. A task handed to the agent comes first.
 func formatDraftView(d Draft, totalWidth int) string {
+	task := taskBodyLines(d, totalWidth)
 	reply := formatDraftBody(d.Body, totalWidth)
 	label, quoted := T("body.question"), d.Question
 	if strings.TrimSpace(quoted) == "" {
 		label, quoted = T("body.context"), d.Context
 	}
 	if strings.TrimSpace(quoted) == "" {
-		return reply
+		return strings.Join(append(task, reply), "\n")
 	}
-	return strings.Join([]string{
+	return strings.Join(append(task,
 		padLeftLine(styleBodyMetaLabel.Render(label), totalWidth),
 		formatQuotedText(quoted, totalWidth),
 		"",
 		padLeftLine(styleBodyMetaLabel.Render(T("body.reply")), totalWidth),
 		reply,
-	}, "\n")
+	), "\n")
 }
 
 // formatQuotedText shows text verbatim and muted behind a thin bar, wrapped to the width.

@@ -525,6 +525,9 @@ func (m model) listenInfoLines(now time.Time) []string {
 }
 
 func runListenCLI(root string, args []string) int {
+	if len(args) > 0 && args[0] == "relay" {
+		return runListenRelay(root, args[1:])
+	}
 	fs := flag.NewFlagSet("listen", flag.ContinueOnError)
 	homeFlag := fs.String("home", root, "autopilot data directory")
 	detail := fs.String("detail", "", "latest error text")

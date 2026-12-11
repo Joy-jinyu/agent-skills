@@ -34,6 +34,7 @@ func helpGroups() (left, right []shortcutGroup) {
 				{key: "s", desc: T("help.send")},
 				{key: "x", desc: T("help.skip")},
 				{key: "e", desc: T("help.edit")},
+				{key: "t", desc: T("help.task")},
 				{key: "V", desc: T("help.viewFull")},
 				{key: "o", desc: T("help.openSource")},
 			},
@@ -48,7 +49,6 @@ func helpGroups() (left, right []shortcutGroup) {
 				{key: "T", desc: T("help.theme")},
 				{key: "L", desc: T("help.language")},
 				{key: "r", desc: T("help.refresh")},
-				{key: "?", desc: T("help.toggle")},
 			},
 		},
 	}

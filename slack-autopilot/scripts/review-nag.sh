@@ -8,6 +8,9 @@
 # $NAG_SESSION if set, otherwise the most recently active client; without tmux it falls back to a macOS notification.
 # Every loop it also sends drafts whose auto-send countdown has ended (`autopilot.sh autosend due`) and notifies each one.
 # Drafts being sent get no review reminder; once stuck in sending (5 min or more) it asks the user to check Slack instead.
+# A draft whose task is with the agent (`autopilot.sh task`, queued or running for less than 4 hours: a task the agent
+# forgot reads as stale and reminders resume) gets no review reminder either; when the task is done or failed it
+# notifies once (`autopilot.sh task notify-due` records what was notified), whatever the reminder switch says.
 # Notification text comes from `autopilot.sh notify message` in the console language (`autopilot.sh lang`).
 set -u
 scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -134,6 +137,17 @@ while true; do
     done < <(printf '%s' "$due_json" | jq -r '.[] | [.status, .id, .to] | @tsv' 2>/dev/null)
   fi
   now=$(date +%s)
+  # A finished task is notified once. Its draft's current version counts as notified, so the review reminder below
+  # does not announce the reply the agent just rewrote as a new draft.
+  task_json="$(bash "$scripts_dir/autopilot.sh" task notify-due --json 2>/dev/null)" || true
+  if [ -n "$task_json" ] && [ "$task_json" != "[]" ]; then
+    echo "$(date +%T) tasks finished: $task_json"
+    while IFS=$'\t' read -r status id updated_at to; do
+      [ -z "$id" ] && continue
+      notify_kind "task-$status" "$id" "$to"
+      last_sent["${id}:${updated_at}"]=$now
+    done < <(printf '%s' "$task_json" | jq -r '.[] | [.status, .draft_id, .draft_updated_at, .to] | @tsv' 2>/dev/null)
+  fi
   # If the settings cannot be read (database busy, bad value), keep the last values; never read yet means no reminder this round.
   if cfg="$(bash "$scripts_dir/autopilot.sh" notify status --json 2>/dev/null)" &&
     e="$(printf '%s' "$cfg" | jq -r '.enabled | if type == "boolean" then . else error("enabled missing") end')" &&
@@ -146,7 +160,7 @@ while true; do
   # Stuck-sending alerts fire even with reminders off (auto-send may have posted); only review reminders honor the switch.
   stuck_every="${NAG_EVERY:-180}"
   json="$(bash "$scripts_dir/autopilot.sh" draft list --status pending --json 2>/dev/null || echo '[]')"
-  while IFS=$'\t' read -r status stuck id updated_at to; do
+  while IFS=$'\t' read -r status stuck task id updated_at to; do
     [ -z "$id" ] && continue
     if [[ "$status" == "sending" ]]; then
       # In flight: nothing to review. Stuck (sending_stuck, 5 min or more): ask the user to check Slack.
@@ -160,6 +174,8 @@ while true; do
       continue
     fi
     [[ "$enabled" == "true" ]] || continue
+    # The agent is working on this draft's task: nothing to review until it is done.
+    [[ "$task" == "busy" ]] && continue
     key="${id}:${updated_at}"
     prev="${last_sent[$key]:-0}"
     if (( prev == 0 || now - prev >= NAG_EVERY )); then
@@ -170,6 +186,6 @@ while true; do
       fi
       last_sent[$key]=$now
     fi
-  done < <(printf '%s' "$json" | jq -r '.[] | [.status, (.sending_stuck // false | tostring), .id, .updated_at, .meta.to] | @tsv' 2>/dev/null)
+  done < <(printf '%s' "$json" | jq -r '.[] | [.status, (.sending_stuck // false | tostring), (if (.task.status == "queued" or .task.status == "running") and (.task.stale | not) then "busy" else "none" end), .id, .updated_at, .meta.to] | @tsv' 2>/dev/null)
   sleep 5
 done

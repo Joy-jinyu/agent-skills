@@ -104,14 +104,20 @@ func hasCountdown(text, pattern string) bool {
 
 func captureStdout(t *testing.T, fn func() int) (string, int) {
 	t.Helper()
+	return captureFile(t, &os.Stdout, fn)
+}
+
+// captureFile runs fn with *f (os.Stdout or os.Stderr) redirected to a pipe and returns what fn wrote there.
+func captureFile(t *testing.T, f **os.File, fn func() int) (string, int) {
+	t.Helper()
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	orig := os.Stdout
-	os.Stdout = w
+	orig := *f
+	*f = w
 	code := fn()
-	os.Stdout = orig
+	*f = orig
 	_ = w.Close()
 	out, _ := io.ReadAll(r)
 	return string(out), code
@@ -500,7 +506,7 @@ func TestHelpListsAutosendAndFits24Rows(t *testing.T) {
 	store := newTestStore(t)
 	m := sized(newModel(store, nil), 80, 24)
 	view := screen(t, press(m, "?"), 80, 24)
-	for _, want := range []string{"a         Auto-send this person", "A         Auto-send this channel", "autosend add all", "autosend delay", "Cycle interval", "Toggle shortcuts"} {
+	for _, want := range []string{"a         Auto-send this person", "A         Auto-send this channel", "autosend add all", "autosend delay", "Cycle interval", "Hand the task to the agent"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("help missing %q:\n%s", want, view)
 		}

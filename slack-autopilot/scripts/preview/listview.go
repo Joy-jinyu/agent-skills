@@ -167,26 +167,41 @@ func renderListRow(it viewItem, selected bool, kind boxKind, twoLines bool, widt
 	if badge != "" {
 		badge = "  " + badge
 	}
+	// The task mark is muted on a plain row; on the selected bar it keeps the bar's style.
+	task, mutedTask := taskBadge(d), ""
+	if task != "" {
+		task = "  " + task
+		mutedTask = styleRowMeta.Render(task)
+	}
 	if twoLines {
 		title := fmt.Sprintf("%d  %s%s", it.Ordinal, d.Meta.To, badge)
 		const indent = "    "
 		sub := indent + draftSubline(d, innerWidth(width)-len(indent))
 		if selected {
 			return []string{
-				fillRow(styleRowSelBar.Render(fmt.Sprintf("› %s %s", dot, title)), width, colorSelBg),
+				fillRow(styleRowSelBar.Render(fmt.Sprintf("› %s %s%s", dot, title, task)), width, colorSelBg),
 				fillRow(styleRowSelSubBar.Render(sub), width, colorSelSub),
 			}
 		}
 		return []string{
-			padLeftLine(fmt.Sprintf("  %s %s", dot, styleRowTitle.Render(title)), width),
+			padLeftLine(fmt.Sprintf("  %s %s%s", dot, styleRowTitle.Render(title), mutedTask), width),
 			padLeftLine(styleRowMeta.Render(sub), width),
 		}
 	}
-	label := fmt.Sprintf("%d  %s · %s%s", it.Ordinal, d.Meta.To, d.Topic, badge)
-	if selected {
-		return []string{fillRow(styleRowSelBar.Render(fmt.Sprintf("› %s %s", dot, label)), width, colorSelBg)}
+	// One line: the marks follow the name and the topic takes what is left, so a long topic never hides them.
+	room := innerWidth(width) - len("› ● ")
+	head := fmt.Sprintf("%d  ", it.Ordinal)
+	marksW := ansi.StringWidth(badge + task)
+	name := ansi.Truncate(d.Meta.To, max(minChannelNameWidth, room-ansi.StringWidth(head)-marksW), "…")
+	head += name + badge
+	topic := ""
+	if left := room - ansi.StringWidth(head) - marksW; left > ansi.StringWidth(" · ")+1 {
+		topic = ansi.Truncate(" · "+d.Topic, left, "…")
 	}
-	return []string{padLeftLine(fmt.Sprintf("  %s %s", dot, styleRowTitle.Render(label)), width)}
+	if selected {
+		return []string{fillRow(styleRowSelBar.Render(fmt.Sprintf("› %s %s%s%s", dot, head, task, topic)), width, colorSelBg)}
+	}
+	return []string{padLeftLine(fmt.Sprintf("  %s %s%s%s", dot, styleRowTitle.Render(head), mutedTask, styleRowTitle.Render(topic)), width)}
 }
 
 // windowLines cuts height rows, keeping the selected item fully visible and, when possible, its group header above it.

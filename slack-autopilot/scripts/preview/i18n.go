@@ -187,8 +187,13 @@ func runLangCLI(root string, args []string) int {
 	return 0
 }
 
-// nagKinds are the review-nag.sh notifications; the auto-send ones are named after the `autosend due` statuses.
-var nagKinds = []string{"title", autoSendSent, autoSendFail, autoSendUnrecorded, autoSendUncertain, autoSendStale, "stuck", "new", "waiting"}
+// nagKinds are the review-nag.sh notifications; the auto-send ones are named after the `autosend due` statuses, the
+// task ones after the task outcomes.
+var nagKinds = []string{"title", autoSendSent, autoSendFail, autoSendUnrecorded, autoSendUncertain, autoSendStale, "stuck", "new", "waiting",
+	taskKindPrefix + taskDone, taskKindPrefix + taskFailed}
+
+// taskKindPrefix marks the notifications about a task outcome; their id is the draft's.
+const taskKindPrefix = "task-"
 
 // runNotifyMessage prints one review-nag.sh notification in the saved language. Its arguments are positional and
 // never parsed as flags, so a recipient name starting with "-" is safe. A store that cannot be read still gets text.
@@ -247,6 +252,13 @@ func runNotifyCard(root string, args []string) int {
 		_ = applyStoredLanguage(store)
 		d, err = store.GetDraft(id)
 		found = err == nil
+		if status, ok := strings.CutPrefix(kind, taskKindPrefix); ok && found {
+			// The outcome being announced, even if a newer task was queued since.
+			d.Task = nil
+			if t, err := store.LatestTask(id, status); err == nil {
+				d.Task = &DraftTask{ID: t.ID, Status: t.Status, Summary: t.Summary, Note: t.Note}
+			}
+		}
 		store.Close()
 	}
 	out, _ := json.Marshal(buildNotifyCard(kind, id, to, d, found))
@@ -265,6 +277,11 @@ func buildNotifyCard(kind, id, to string, d Draft, found bool) notifyCard {
 		return c
 	}
 	c.Title = joinMeta(to, d.channelTitle(), conversationKind(d))
+	if strings.HasPrefix(kind, taskKindPrefix) && d.Task != nil {
+		c.Body = joinLines(clipRunes(fallback(firstTextLine(d.Task.Note), d.Topic), cardQuestionRunes),
+			clipRunes(firstTextLine(d.Task.Summary), cardAnswerRunes))
+		return c
+	}
 	if asked := firstTextLine(d.Question); asked != "" {
 		c.Body = T("card.asked", clipRunes(asked, cardQuestionRunes))
 		if line := firstTextLine(d.Body); line != "" {

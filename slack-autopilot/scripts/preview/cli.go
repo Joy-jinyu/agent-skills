@@ -46,6 +46,8 @@ func runCLI(root string, args []string) int {
 		return runLangCLI(root, args[1:])
 	case "listen":
 		return runListenCLI(root, args[1:])
+	case "task":
+		return runTaskCLI(root, args[1:])
 	case "-h", "--help", "help":
 		printRootUsage()
 		return 0
@@ -98,7 +100,19 @@ Commands:
   listen state <connected|disconnected|stopped|failed> [--detail text] [--pid N]
                         Record the listener state (written by listen.sh)
   listen checked --at <UTC>|--clear
-                        Record the end of the last catch-up, or forget it on a deliberate stop`)
+                        Record the end of the last catch-up, or forget it on a deliberate stop
+  listen relay --from <fifo> --listener <pid>
+                        listen.sh's only stdout writer: message lines plus autopilot_task lines
+  task add <draft-id> [--note TEXT]
+                        Hand a pending draft's task to the agent (refused while one is in progress)
+  task claim <task-id> [--window T]
+                        Take a queued task (fails if it is not queued, so only one agent works on it)
+  task done|fail <task-id> --summary TEXT
+                        Record the outcome (TEXT may be - for stdin)
+  task list [--status queued,running|done|failed|active|all] · task show <task-id> (--json)
+  task pending-events [--reset]
+                        Print queued tasks not printed yet as autopilot_task lines
+  task notify-due       Finished tasks not notified yet, marked notified (--json, for review-nag.sh)`)
 }
 
 func parseFlagsAnyOrder(fs *flag.FlagSet, args []string) ([]string, error) {

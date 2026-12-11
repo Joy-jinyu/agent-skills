@@ -19,6 +19,7 @@ const (
 	confirmNone confirmKind = iota
 	confirmSend
 	confirmSkip
+	confirmCancelTask
 )
 
 type sendResultMsg struct {
@@ -49,12 +50,12 @@ type model struct {
 	activeBox boxKind
 	counts    boxCounts
 
-	all             []Draft
-	items           []viewItem
-	drafts          []Draft
-	selectedIdx     int
-	selectedID      string
-	selectedUpdated string
+	all         []Draft
+	items       []viewItem
+	drafts      []Draft
+	selectedIdx int
+	selectedID  string
+	selectedRev string // the selected draft's revision(); a change refreshes the body
 
 	viewport viewport.Model
 	status   string
@@ -71,9 +72,16 @@ type model struct {
 
 	query     string
 	searching bool
-	group     groupMode
-	layout    layoutMode
-	themeIdx  int
+
+	// taskInput: the t input is open, typing taskNote for taskDraftID; taskHeldAuto: opening it stopped a countdown.
+	taskInput    bool
+	taskNote     string
+	taskDraftID  string
+	taskHeldAuto bool
+
+	group    groupMode
+	layout   layoutMode
+	themeIdx int
 
 	notifyOn    bool
 	notifyEvery int
@@ -171,7 +179,7 @@ func (m *model) rebuildView(resetScrollIfChanged bool) {
 	drafts := viewDrafts(m.items)
 
 	prevID := m.selectedID
-	prevUpdated := m.selectedUpdated
+	prevRev := m.selectedRev
 
 	idx, id := -1, ""
 	switch {
@@ -192,14 +200,14 @@ func (m *model) rebuildView(resetScrollIfChanged bool) {
 	m.selectedIdx = idx
 	m.selectedID = id
 	if idx >= 0 && idx < len(drafts) {
-		m.selectedUpdated = drafts[idx].UpdatedAt
+		m.selectedRev = drafts[idx].revision()
 	} else {
-		m.selectedUpdated = ""
+		m.selectedRev = ""
 	}
 
 	m.syncViewportLayout()
 
-	changed := prevID != m.selectedID || prevUpdated != m.selectedUpdated
+	changed := prevID != m.selectedID || prevRev != m.selectedRev
 	if changed || !m.ready {
 		m.refreshViewportContent(resetScrollIfChanged && prevID != m.selectedID)
 	}
@@ -346,6 +354,7 @@ func (m model) shortcutItems() []shortcutItem {
 			{key: "s", desc: T("key.send")},
 			{key: "e", desc: T("key.edit")},
 			{key: "x", desc: T("key.skip")},
+			{key: "t", desc: T("key.task")},
 			{key: "/", desc: T("key.search")},
 			{key: "m", desc: T("key.group")},
 			{key: "z", desc: T("key.zoom")},
@@ -424,7 +433,7 @@ func (m *model) selectIndex(idx int) {
 	}
 	m.selectedIdx = idx
 	m.selectedID = target.ID
-	m.selectedUpdated = target.UpdatedAt
+	m.selectedRev = target.revision()
 	m.status = ""
 	m.refreshViewportContent(true)
 }
@@ -441,7 +450,7 @@ func (m *model) switchBox(step int) {
 	next := ((cur+step)%len(boxes) + len(boxes)) % len(boxes)
 	m.activeBox = boxes[next]
 	m.selectedID = ""
-	m.selectedUpdated = ""
+	m.selectedRev = ""
 	m.status = ""
 	m.reloadDrafts(true)
 }
@@ -534,6 +543,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.showHelp {
 			return m.handleHelpKey(msg)
 		}
+		if m.taskInput {
+			return m.handleTaskInputKey(msg)
+		}
 		if m.searching {
 			return m.handleSearchKey(msg)
 		}
@@ -597,7 +609,8 @@ func (m model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 		latest, err := m.store.GetDraft(draft.ID)
 		skippable := kind == confirmSkip && latest.Status == "sending"
-		if err != nil || (latest.Status != "pending" && !skippable) {
+		// A task can be cancelled whatever its draft's state.
+		if err != nil || (latest.Status != "pending" && !skippable && kind != confirmCancelTask) {
 			m.status = T("status.alreadyHandled")
 			m.reloadDrafts(true)
 			return m, nil
@@ -616,6 +629,14 @@ func (m model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.reloadDrafts(true)
 			return m, nil
+		case confirmCancelTask:
+			if _, err := m.store.CancelTask(draft.Task.ID); err != nil {
+				m.status = "✕ " + T("status.cancelTaskFailed", err)
+			} else {
+				m.status = "✓ " + T("status.taskCancelled")
+			}
+			m.reloadDrafts(true)
+			return m, nil
 		}
 		return m, nil
 	default:
@@ -623,9 +644,12 @@ func (m model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.confirm = confirmNone
 		m.confirmTitle = ""
 		m.confirmDraft = Draft{}
-		if kind == confirmSend {
+		switch kind {
+		case confirmSend:
 			m.status = T("status.sendCancelled")
-		} else {
+		case confirmCancelTask:
+			m.status = T("status.taskKept")
+		default:
 			m.status = T("status.cancelled")
 		}
 		if m.confirmHeldAuto {
@@ -810,7 +834,7 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.confirmHeldAuto = held
 		m.confirm = confirmSend
 		m.confirmDraft = d
-		m.confirmTitle = T("confirm.sendTo", d.Meta.To) + "\n" + T("confirm.channel", d.Meta.Channel) + threadNote
+		m.confirmTitle = taskConfirmLine(d, "confirm.taskSend") + T("confirm.sendTo", d.Meta.To) + "\n" + T("confirm.channel", d.Meta.Channel) + threadNote
 		return m, nil
 	case "x":
 		if m.activeBox != boxPending {
@@ -834,7 +858,10 @@ func (m model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.confirmHeldAuto = held
 		m.confirm = confirmSkip
 		m.confirmDraft = d
-		m.confirmTitle = T("confirm.skip", d.ID) + "\n" + T("confirm.skipNote")
+		m.confirmTitle = taskConfirmLine(d, "confirm.taskSkip") + T("confirm.skip", d.ID) + "\n" + T("confirm.skipNote")
+		return m, nil
+	case "t":
+		m.openTaskInput()
 		return m, nil
 	case "o":
 		d, ok := m.currentDraft()
@@ -875,28 +902,42 @@ func (m model) handleSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case tea.KeyEnter:
 		m.searching = false
 		return m, nil
-	case tea.KeyBackspace:
-		r := []rune(m.query)
-		if len(r) > 0 {
-			m.query = string(r[:len(r)-1])
-		}
-	case tea.KeyCtrlU:
-		m.query = ""
 	case tea.KeyUp:
 		m.moveSelection(-1)
 		return m, nil
 	case tea.KeyDown:
 		m.moveSelection(1)
 		return m, nil
-	case tea.KeySpace:
-		m.query += " "
-	case tea.KeyRunes:
-		m.query += string(msg.Runes)
 	default:
-		return m, nil
+		q, ok := editLine(m.query, msg)
+		if !ok {
+			return m, nil
+		}
+		m.query = q
 	}
 	m.rebuildView(true)
 	return m, nil
+}
+
+// editLine applies a typing key (runes, space, backspace, ^U) to a one-line input; ok is false for other keys.
+// The search and the t input share it.
+func editLine(s string, msg tea.KeyMsg) (string, bool) {
+	switch msg.Type {
+	case tea.KeyBackspace:
+		r := []rune(s)
+		if len(r) > 0 {
+			s = string(r[:len(r)-1])
+		}
+	case tea.KeyCtrlU:
+		s = ""
+	case tea.KeySpace:
+		s += " "
+	case tea.KeyRunes:
+		s += string(msg.Runes)
+	default:
+		return s, false
+	}
+	return s, true
 }
 
 func (m model) notifyLabel() string {
@@ -908,6 +949,8 @@ func (m model) notifyLabel() string {
 
 func (m model) footerStatus() string {
 	switch {
+	case m.taskInput:
+		return m.taskInputLine()
 	case m.searching:
 		return T("footer.searching", m.query, len(m.drafts))
 	case m.status != "":
@@ -1013,12 +1056,17 @@ func (m model) renderHelp(headerLines []string) string {
 
 func (m model) renderConfirm() string {
 	boxW := min(max(24, m.width-4), 56)
+	yes, other := T("confirm.yes"), T("confirm.otherKey")
+	if m.confirm == confirmCancelTask {
+		// "Cancel" would name both answers here: say what y does and that other keys go back.
+		yes, other = T("confirm.cancelTaskYes"), T("confirm.back")
+	}
 	content := strings.Join([]string{
 		styleConfirmHead.Render(T("confirm.title")),
 		"",
 		styleRowTitle.Render(m.confirmTitle),
 		"",
-		styleKeyName.Render("y") + " " + styleKeyDesc.Render(T("confirm.yes")) + styleKeySep.Render(" · ") + styleKeyDesc.Render(T("confirm.otherKey")),
+		styleKeyName.Render("y") + " " + styleKeyDesc.Render(yes) + styleKeySep.Render(" · ") + styleKeyDesc.Render(other),
 	}, "\n")
 	box := styleConfirmBox.Width(boxW).Render(content)
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)

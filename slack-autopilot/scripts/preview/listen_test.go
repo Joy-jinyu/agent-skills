@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"os"
@@ -682,22 +683,64 @@ func childPIDs(t *testing.T, pid int) []int {
 	return kids
 }
 
+// descendants lists every process below pid (children, their children, …), by parent PID.
+func descendants(t *testing.T, pid int) []int {
+	t.Helper()
+	out, err := exec.Command("ps", "-A", "-o", "pid=,ppid=").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kids := map[int][]int{}
+	for _, l := range strings.Split(string(out), "\n") {
+		f := strings.Fields(l)
+		if len(f) != 2 {
+			continue
+		}
+		c, err1 := strconv.Atoi(f[0])
+		p, err2 := strconv.Atoi(f[1])
+		if err1 == nil && err2 == nil {
+			kids[p] = append(kids[p], c)
+		}
+	}
+	var all []int
+	for queue := kids[pid]; len(queue) > 0; queue = queue[1:] {
+		all = append(all, queue[0])
+		queue = append(queue, kids[queue[0]]...)
+	}
+	return all
+}
+
+// mustAllGo fails unless every pid has exited within limit; it names the survivors.
+func mustAllGo(t *testing.T, pids []int, limit time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for _, p := range pids {
+		for !processGone(p) && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !processGone(p) {
+			out, _ := exec.Command("ps", "-o", "pid=,ppid=,command=", "-p", strconv.Itoa(p)).Output()
+			t.Fatalf("process %d still running: %s", p, out)
+		}
+	}
+}
+
 func processGone(pid int) bool {
 	return syscall.Kill(pid, 0) == syscall.ESRCH
 }
 
 // liveListen is a running listen.sh with its children identified by PID.
 type liveListen struct {
-	cmd      *exec.Cmd
-	done     chan error
-	out      *strings.Builder
-	home     string
-	slack    int    // the fake slackctl
-	jq       int    // the classifier
-	writer   int    // the state writer (stdin is the states FIFO)
-	loop     int    // the message loop (stdin is the events FIFO)
-	watchdog int    // the watchdog
-	workDir  string // listen.sh's FIFO directory
+	cmd     *exec.Cmd
+	done    chan error
+	out     *strings.Builder
+	home    string
+	slack   int    // the fake slackctl
+	jq      int    // the classifier
+	writer  int    // the state writer (stdin is the states FIFO)
+	loop    int    // the message loop (stdin is the events FIFO)
+	helpers []int  // the task poller and the watchdog (subshells with nothing else to tell them apart)
+	workDir string // listen.sh's FIFO directory
 }
 
 // fifoOnStdin is the path of the file on pid's stdin, from lsof.
@@ -714,7 +757,7 @@ func fifoOnStdin(t *testing.T, pid int) string {
 
 // startListening runs listen.sh under sh (in its own process group) with a fake slackctl whose listen part is
 // script; the fake records its pid in $STATE_DIR/slackctl.pid. It returns once the store says connected and all
-// five children are identified.
+// six children are found.
 func startListening(t *testing.T, sh, script string) *liveListen {
 	t.Helper()
 	if _, err := exec.LookPath("lsof"); err != nil {
@@ -738,8 +781,9 @@ echo '{"type":"_connected"}'
 		t.Fatal(err)
 	}
 	go func() { l.done <- l.cmd.Wait() }()
+	// Whatever a test leaves, nothing below listen.sh may outlive it.
 	t.Cleanup(func() {
-		for _, p := range []int{l.slack, l.jq, l.writer, l.loop, l.watchdog, l.cmd.Process.Pid} {
+		for _, p := range append(descendants(t, l.cmd.Process.Pid), l.cmd.Process.Pid) {
 			if p > 0 && !processGone(p) {
 				_ = syscall.Kill(p, syscall.SIGKILL)
 			}
@@ -756,6 +800,7 @@ echo '{"type":"_connected"}'
 		}
 		if len(raw) > 0 && st.State == listenConnected {
 			l.slack, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+			l.helpers = nil
 			for _, c := range childPIDs(t, l.cmd.Process.Pid) {
 				comm, _ := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(c)).Output()
 				switch name := strings.TrimSpace(string(comm)); {
@@ -768,16 +813,16 @@ echo '{"type":"_connected"}'
 				case strings.HasSuffix(fifoOnStdin(t, c), "/events"):
 					l.loop = c
 				default:
-					l.watchdog = c
+					l.helpers = append(l.helpers, c)
 				}
 			}
-			if l.slack > 0 && l.jq > 0 && l.writer > 0 && l.loop > 0 && l.watchdog > 0 {
+			if l.slack > 0 && l.jq > 0 && l.writer > 0 && l.loop > 0 && len(l.helpers) == 2 {
 				return l
 			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatalf("listen.sh did not connect with all five children: %+v", l)
+	t.Fatalf("listen.sh did not connect with all six children: %+v", l)
 	return nil
 }
 
@@ -807,8 +852,8 @@ func (l *liveListen) state(t *testing.T) listenStatus {
 }
 
 // TestListenScriptStopsItsChildrenOnSignal: Ctrl-C (SIGINT to the whole process group), and SIGTERM or SIGHUP to
-// listen.sh alone, must stop the fake slackctl, jq, the writer and the loop, remove the FIFO directory, and leave
-// the state stopped.
+// listen.sh alone, must stop the fake slackctl, jq, the writer, the loop and the task poller, remove the FIFO
+// directory, and leave the state stopped.
 func TestListenScriptStopsItsChildrenOnSignal(t *testing.T) {
 	shells := []string{"bash"}
 	if _, err := os.Stat("/bin/bash"); err == nil {
@@ -821,6 +866,7 @@ func TestListenScriptStopsItsChildrenOnSignal(t *testing.T) {
 				if _, err := os.Stat(l.workDir); err != nil {
 					t.Fatalf("FIFO directory should exist while running: %v", err)
 				}
+				all := descendants(t, l.cmd.Process.Pid)
 				switch sig {
 				case "INT to group":
 					_ = syscall.Kill(-l.cmd.Process.Pid, syscall.SIGINT)
@@ -830,15 +876,8 @@ func TestListenScriptStopsItsChildrenOnSignal(t *testing.T) {
 					_ = syscall.Kill(l.cmd.Process.Pid, syscall.SIGHUP)
 				}
 				l.wait(t)
-				for _, p := range []int{l.slack, l.jq, l.writer, l.loop, l.watchdog} {
-					for i := 0; i < 50 && !processGone(p); i++ {
-						time.Sleep(100 * time.Millisecond)
-					}
-					if !processGone(p) {
-						out, _ := exec.Command("ps", "-o", "pid=,command=", "-p", strconv.Itoa(p)).Output()
-						t.Fatalf("child %d still running after listen.sh exited: %s", p, out)
-					}
-				}
+				// Every process below listen.sh, the helpers' sleep included.
+				mustAllGo(t, append(all, append([]int{l.slack, l.jq, l.writer, l.loop}, l.helpers...)...), 5*time.Second)
 				if _, err := os.Stat(l.workDir); !os.IsNotExist(err) {
 					t.Fatalf("FIFO directory %s should be removed, got %v", l.workDir, err)
 				}
@@ -971,22 +1010,15 @@ done
 }
 
 // TestWatchdogStopsChildrenWhenListenerIsKilled: SIGKILL on listen.sh alone (no trap runs) must not leave slackctl,
-// jq, the writer or the loop running; the watchdog stops them within seconds.
+// jq, the writer, the loop or the task poller running; the watchdog stops them within seconds.
 func TestWatchdogStopsChildrenWhenListenerIsKilled(t *testing.T) {
 	l := startListening(t, "bash", "exec sleep 60\n")
+	all := descendants(t, l.cmd.Process.Pid)
 	if err := syscall.Kill(l.cmd.Process.Pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
 	l.wait(t)
-	for _, p := range []int{l.slack, l.jq, l.writer, l.loop, l.watchdog} {
-		for i := 0; i < 120 && !processGone(p); i++ {
-			time.Sleep(100 * time.Millisecond)
-		}
-		if !processGone(p) {
-			out, _ := exec.Command("ps", "-o", "pid=,command=", "-p", strconv.Itoa(p)).Output()
-			t.Fatalf("child %d still running 12 s after listen.sh was killed: %s", p, out)
-		}
-	}
+	mustAllGo(t, all, 12*time.Second)
 }
 
 // TestWatchdogEndsListenerWhenItsParentIsGone: when the process that started listen.sh dies (nobody reads its
@@ -1107,5 +1139,458 @@ func TestStoppedShowsItsReason(t *testing.T) {
 
 	if got := (listenStatus{State: listenStopped, EffectiveState: listenStopped, Detail: "starting"}).shownDetail(); got != "" {
 		t.Fatalf(`"starting" should not be shown as a reason, got %q`, got)
+	}
+}
+
+// TestListenScriptPrintsTaskRequests: a task queued from the console reaches stdout once as an autopilot_task line,
+// beside the message events; a task added while listening follows within a few seconds; a restarted listener prints
+// the tasks still queued again.
+func TestListenScriptPrintsTaskRequests(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cache := buildAutopilot(t, tmp)
+	scripts, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SLACK_AUTOPILOT_HOME", home)
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("AP", filepath.Join(scripts, "autopilot.sh"))
+	useFakeAuth(t)
+	store, err := openStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := taskDraft(t, store), taskDraft(t, store)
+	if _, err := store.AddTask(first.ID, "改成蓝色"); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	t.Setenv("SECOND", second.ID)
+
+	// Long enough for several polls after each task, so a repeat would show.
+	fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+echo '{"type":"_connected"}'
+sleep 4
+bash "$AP" task add "$SECOND" >/dev/null
+sleep 7
+echo '{"type":"message","channel":"D0000000001","user":"U0000000002","ts":"1.1","text":"hello"}'
+sleep 1
+`)
+	run := func() []string {
+		out, err := exec.Command("bash", filepath.Join(scripts, "listen.sh")).Output()
+		if err != nil {
+			t.Fatalf("listen.sh: %v", err)
+		}
+		return strings.Split(strings.TrimSpace(string(out)), "\n")
+	}
+	task := func(id, draft, note string) string {
+		return `{"type":"autopilot_task","task_id":"` + id + `","draft_id":"` + draft + `","note":"` + note + `"}`
+	}
+	lines := run()
+	if len(lines) != 3 || lines[0] != task("1", first.ID, "改成蓝色") || lines[1] != task("2", second.ID, "") || !strings.Contains(lines[2], `"kind":"REPLY_OK"`) {
+		t.Fatalf("each task once, then the message, got:\n%s", strings.Join(lines, "\n"))
+	}
+
+	// Nobody claimed task 2; task 1 was claimed. The next listener prints task 2 again, and only once.
+	store, err = openStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClaimTask(1, ""); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+echo '{"type":"_connected"}'
+sleep 7
+`)
+	if lines := run(); len(lines) != 1 || lines[0] != task("2", second.ID, "") {
+		t.Fatalf("a restart prints the still-queued task once, got:\n%s", strings.Join(lines, "\n"))
+	}
+}
+
+// listenEnv points listen.sh at a temp home and cache with a prebuilt binary and returns the home and the scripts
+// directory; AP is autopilot.sh for fake slackctl scripts.
+func listenEnv(t *testing.T) (home, scripts string) {
+	t.Helper()
+	tmp := t.TempDir()
+	home = filepath.Join(tmp, "home")
+	cache := buildAutopilot(t, tmp)
+	scripts, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SLACK_AUTOPILOT_HOME", home)
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("AP", filepath.Join(scripts, "autopilot.sh"))
+	t.Setenv("STATE_DIR", tmp)
+	useFakeAuth(t)
+	return home, scripts
+}
+
+// TestListenStdoutLinesNeverMix: long (5 KB) message lines stream while many task requests are printed, and stdout
+// is read slowly so the pipe stays full (that is when the kernel splits long writes); every line must be one whole
+// event. Two processes writing one pipe mix such lines (writes are atomic only up to 512 bytes on macOS); listen.sh
+// has a single writer.
+func TestListenStdoutLinesNeverMix(t *testing.T) {
+	home, scripts := listenEnv(t)
+	store, err := openStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	const tasks = 60
+	for i := 0; i < tasks; i++ {
+		ids = append(ids, taskDraft(t, store).ID)
+	}
+	const messages = 300
+	// The tasks are added from here, not from the fake: a shell whose background child exits while it writes into a
+	// full pipe gets EINTR and cuts its line (real slackctl, a Go program, retries).
+	fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+echo '{"type":"_connected"}'
+big=$(head -c 5000 /dev/zero | tr '\0' 'x')
+i=0
+while [ $i -lt `+strconv.Itoa(messages)+` ]; do
+  printf '{"type":"message","channel":"D0000000001","user":"U0000000002","ts":"1.%d","text":"%s"}\n' $i "$big"
+  i=$((i+1))
+  [ $((i % 10)) -eq 0 ] && sleep 0.2
+done
+sleep 4
+`)
+	cmd := exec.Command("bash", filepath.Join(scripts, "listen.sh"))
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	added := make(chan error, 1)
+	go func() {
+		defer store.Close()
+		time.Sleep(time.Second)
+		for _, id := range ids {
+			if _, err := store.AddTask(id, ""); err != nil {
+				added <- err
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		added <- nil
+	}()
+	var out []byte
+	buf := make([]byte, 1500)
+	for {
+		n, err := pipe.Read(buf)
+		out = append(out, buf[:n]...)
+		if err != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond) // about 150 KB/s, slower than the fake writes
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("listen.sh: %v", err)
+	}
+	if err := <-added; err != nil {
+		t.Fatal(err)
+	}
+	var msgs, taskLines, broken int
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
+		var ev map[string]any
+		switch {
+		case json.Unmarshal([]byte(line), &ev) != nil:
+			broken++
+		case ev["kind"] == "REPLY_OK" && len(ev["text"].(string)) == 5000:
+			msgs++
+			seen[ev["ts"].(string)] = true
+		case ev["type"] == "autopilot_task":
+			taskLines++
+		default:
+			broken++
+		}
+	}
+	if broken != 0 || msgs != messages || taskLines != tasks {
+		var missing []string
+		for i := 0; i < messages; i++ {
+			if ts := "1." + strconv.Itoa(i); !seen[ts] {
+				missing = append(missing, ts)
+			}
+		}
+		t.Fatalf("want %d whole messages and %d task lines, got %d and %d with %d broken lines; missing %v",
+			messages, tasks, msgs, taskLines, broken, missing)
+	}
+}
+
+// TestListenDeliversTasksWhileAuthRetries: task requests do not wait for Slack; and the relay printing them stops
+// with the listener.
+func TestListenDeliversTasksWhileAuthRetries(t *testing.T) {
+	home, scripts := listenEnv(t)
+	store, err := openStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := taskDraft(t, store)
+	if _, err := store.AddTask(d.ID, "改成蓝色"); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	fakeSlackctl(t, `echo 'Error: dial tcp: lookup slack.com: no such host' >&2; exit 1`)
+
+	cmd := exec.Command("bash", filepath.Join(scripts, "listen.sh"))
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	got := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(stdout).ReadString('\n')
+		got <- line
+	}()
+	select {
+	case line := <-got:
+		if want := `{"type":"autopilot_task","task_id":"1","draft_id":"` + d.ID + `","note":"改成蓝色"}` + "\n"; line != want {
+			t.Fatalf("got %q, want %q", line, want)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("no task line while auth test keeps failing")
+	}
+	var relay int
+	for _, c := range childPIDs(t, cmd.Process.Pid) {
+		if comm, _ := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(c)).Output(); strings.HasSuffix(strings.TrimSpace(string(comm)), "autopilot") {
+			relay = c
+		}
+	}
+	if relay == 0 {
+		t.Fatal("relay not found among listen.sh's children")
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	_ = cmd.Wait()
+	for i := 0; i < 50 && !processGone(relay); i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !processGone(relay) {
+		t.Fatal("the relay outlived listen.sh")
+	}
+}
+
+// TestRelayPollErrorsGoToTheLog: a database the relay cannot read never reaches stdout or stderr; the error goes to
+// listen.log once, and message lines still pass.
+func TestRelayPollErrorsGoToTheLog(t *testing.T) {
+	tmp := t.TempDir()
+	cache := buildAutopilot(t, tmp)
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(filepath.Join(home, "autopilot.db"), 0o755); err != nil { // a directory: the store cannot open
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(tmp, "out")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	listener := startFakeListener(t)
+	cmd := exec.Command(filepath.Join(cache, "slack-autopilot", "autopilot"), "listen", "relay", "--home", home,
+		"--from", fifo, "--listener", strconv.Itoa(listener.Process.Pid))
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	w, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * taskPollEvery) // several failing polls
+	_, _ = w.WriteString("{\"kind\":\"REPLY_OK\"}\n")
+	_ = w.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("relay: %v (stderr %q)", err, stderr.String())
+	}
+	if stdout.String() != "{\"kind\":\"REPLY_OK\"}\n" || stderr.String() != "" {
+		t.Fatalf("stdout %q, stderr %q", stdout.String(), stderr.String())
+	}
+	raw, _ := os.ReadFile(filepath.Join(home, relayLogName))
+	if n := strings.Count(string(raw), "task poll:"); n != 1 {
+		t.Fatalf("the repeated error is logged once, got %d:\n%s", n, raw)
+	}
+}
+
+// TestRelayMarksTaskOnlyAfterWriting: with stdout gone the task line is not written, so the task stays unemitted
+// (the next listener prints it), and the relay stops its listener.
+func TestRelayMarksTaskOnlyAfterWriting(t *testing.T) {
+	tmp := t.TempDir()
+	cache := buildAutopilot(t, tmp)
+	home := filepath.Join(tmp, "home")
+	store, err := openStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := taskDraft(t, store)
+	added, _ := store.AddTask(d.ID, "")
+	store.Close()
+	fifo := filepath.Join(tmp, "out")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	listener := startFakeListener(t)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close() // nobody reads stdout
+	cmd := exec.Command(filepath.Join(cache, "slack-autopilot", "autopilot"), "listen", "relay", "--home", home,
+		"--from", fifo, "--listener", strconv.Itoa(listener.Process.Pid))
+	cmd.Stdout = w
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a relay that cannot write must fail")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("relay kept running with stdout gone")
+	}
+	if err := listener.Wait(); err == nil || !strings.Contains(err.Error(), "terminated") {
+		t.Fatalf("the relay should have stopped its listener with SIGTERM, got %v", err)
+	}
+	store, err = openStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if got, _ := store.GetTask(added.ID); got.EmittedAt != "" {
+		t.Fatalf("a task whose line was not written must stay unemitted, got %q", got.EmittedAt)
+	}
+}
+
+// fakeRelayScripts copies listen.sh into a temp scripts directory whose autopilot.sh runs the real one, except that
+// `listen relay` runs relay (a shell snippet). It returns the copied listen.sh.
+func fakeRelayScripts(t *testing.T, scripts, relay string) string {
+	t.Helper()
+	dir := t.TempDir()
+	src, err := os.ReadFile(filepath.Join(scripts, "listen.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "listen.sh"), src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := "#!/usr/bin/env bash\nif [ \"$1 $2\" = \"listen relay\" ]; then\n" + relay + "\nfi\nexec bash \"$AP\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "autopilot.sh"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "listen.sh")
+}
+
+// waitListenExit runs cmd (started) to its end within limit and returns the final listener state.
+func waitListenExit(t *testing.T, cmd *exec.Cmd, home string, limit time.Duration) listenStatus {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(limit):
+		t.Fatalf("listen.sh still running after %s", limit)
+	}
+	store, err := openStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	return mustListen(t, store)
+}
+
+// TestListenFailsWhenTheRelayDoesNotStart: a relay that exits at once (failed build, bad flag) must not leave
+// listen.sh waiting forever on its FIFO: it ends within the watchdog interval, failed, with nothing left running.
+func TestListenFailsWhenTheRelayDoesNotStart(t *testing.T) {
+	home, scripts := listenEnv(t)
+	script := fakeRelayScripts(t, scripts, "exit 2")
+	fakeSlackctl(t, `if [ "$1" = auth ]; then printf '%s\n' "$AUTH_OK"; exit 0; fi
+echo '{"type":"_connected"}'
+exec sleep 60
+`)
+	cmd := exec.Command("bash", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+	time.Sleep(time.Second)
+	all := descendants(t, cmd.Process.Pid)
+	start := time.Now()
+	st := waitListenExit(t, cmd, home, 15*time.Second)
+	if st.State != listenFailed || !strings.Contains(st.Detail, "relay") {
+		t.Fatalf("want failed with the relay named, got %+v", st)
+	}
+	mustAllGo(t, all, 5*time.Second)
+	t.Logf("listen.sh ended %.1fs after its start, state %s: %s", time.Since(start).Seconds()+1, st.State, st.Detail)
+}
+
+// TestListenFailsWhenTheRelayDies: the relay killed mid-run ends listen.sh within the watchdog interval with the
+// state failed, without waiting for the next Slack message; nothing is left running.
+func TestListenFailsWhenTheRelayDies(t *testing.T) {
+	l := startListening(t, "bash", "exec sleep 60\n")
+	var relay int
+	for _, c := range l.helpers {
+		if comm, _ := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(c)).Output(); strings.HasSuffix(strings.TrimSpace(string(comm)), "autopilot") {
+			relay = c
+		}
+	}
+	if relay == 0 {
+		t.Fatalf("relay not among the helpers %v", l.helpers)
+	}
+	all := descendants(t, l.cmd.Process.Pid)
+	start := time.Now()
+	_ = syscall.Kill(relay, syscall.SIGKILL)
+	l.wait(t)
+	took := time.Since(start)
+	if took > 8*time.Second {
+		t.Fatalf("listen.sh took %s to notice the relay was gone", took)
+	}
+	if st := l.state(t); st.State != listenFailed || !strings.Contains(st.Detail, "relay") {
+		t.Fatalf("want failed with the relay named, got %+v", st)
+	}
+	mustAllGo(t, all, 5*time.Second)
+	t.Logf("listen.sh ended %.1fs after the relay was killed", took.Seconds())
+}
+
+// TestWatchdogEndsListenerWhenParentGoesDuringAuthRetry: while auth test keeps failing, the parent's death still
+// ends listen.sh and its relay.
+func TestWatchdogEndsListenerWhenParentGoesDuringAuthRetry(t *testing.T) {
+	home, scripts := listenEnv(t)
+	fakeSlackctl(t, `echo 'Error: dial tcp: lookup slack.com: no such host' >&2; exit 1`)
+	parent := exec.Command("sh", "-c", `bash "$0" >/dev/null; true`, filepath.Join(scripts, "listen.sh"))
+	parent.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := parent.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-parent.Process.Pid, syscall.SIGKILL) })
+	var all []int
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline) && len(all) < 3; {
+		time.Sleep(200 * time.Millisecond)
+		all = descendants(t, parent.Process.Pid)
+	}
+	if len(all) < 3 {
+		t.Fatalf("listen.sh did not start its relay and watchdog: %v", all)
+	}
+	_ = parent.Process.Kill()
+	_ = parent.Wait()
+	mustAllGo(t, all, 15*time.Second)
+	store, err := openStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if st := mustListen(t, store); st.State != listenStopped {
+		t.Fatalf("parent gone: stopped through the trap, got %+v", st)
 	}
 }

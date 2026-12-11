@@ -3,13 +3,19 @@
 # (for example Claude Code's Monitor or a Codex command session).
 # kind=REPLY_OK         an @mention of the user or a direct message (may be answered by the rules)
 # kind=ALL_REPORT_ONLY  @channel / @here / @everyone (report only, never reply)
+# type=autopilot_task   the user handed a draft's task to the agent from the console (polled every 3 s, from the
+#                       start, also while Slack auth is retried); queued tasks are printed again when the listener
+#                       starts. Task requests reach the agent only while a listener runs.
+# One process writes stdout, `autopilot.sh listen relay`: the message loop hands it lines through a FIFO and it adds
+# the task lines, so lines never mix (pipe writes from two processes are atomic only up to 512 bytes on macOS).
 # Nothing else is printed. Connection state (disconnected while starting or after a drop, connected, failed on an
 # auth or setup error, stopped on exit) goes to the autopilot store instead; read it with
 # `autopilot.sh listen status --json`. Other slackctl diagnostics are dropped. A network error during
 # `slackctl auth test` is retried with backoff; an auth, credential or setup error ends the script (failed, exit 1),
 # and so does `_auth_error` / `_connect_error` from `slackctl listen`. If stdout goes away the script ends at once.
 # A watchdog ends everything when this script is killed outright (SIGKILL) or when the process that started it is
-# gone (nobody reads the events any more).
+# gone (nobody reads the events any more), also while auth test is retried; and it ends the script with the state
+# failed when the stdout relay is gone (it did not start, or crashed).
 # Run it from a long-lived parent that reads its stdout: the runtime monitor's wrapper or a command session. Started
 # with `&` or nohup from a short-lived shell, it stops as soon as that shell exits; if its parent is already gone at
 # start (PPID 1), the parent check is not armed and only the other exits apply.
@@ -22,8 +28,18 @@ pid=$$
 parent=$PPID
 work_dir="$(mktemp -d)"
 child_pids=()
+auth_sleep=""
 writer_pid=""
+watchdog_pid=""
 stop_detail=""
+# The relay's failure detail, written by on_exit when the watchdog found the relay gone (marker relay_dead).
+relay_failed="the event relay (autopilot.sh listen relay) exited; nothing reaches stdout any more, restart the listener"
+
+# track records a child for on_exit and, in the pids file, for the watchdog (which starts before most children).
+track() {
+  child_pids+=("$1")
+  echo "$1" >>"$work_dir/pids"
+}
 
 # write_state records the state synchronously; a store failure must never stop the listener.
 write_state() {
@@ -34,12 +50,18 @@ write_state() {
 # state writer is then let drain (it ends when fd 3 closes), and stopped is written last; it never replaces failed.
 on_exit() {
   local p
-  for p in "${child_pids[@]}"; do
+  # The watchdog first, so stopping the relay here is not reported as the relay failing.
+  : >"$work_dir/exiting"
+  [[ -n "$watchdog_pid" ]] && kill "$watchdog_pid" 2>/dev/null
+  for p in "${child_pids[@]}" $auth_sleep; do
     kill "$p" 2>/dev/null
   done
   if [[ -n "$writer_pid" ]]; then
     exec 3>&-
     wait "$writer_pid" 2>/dev/null
+  fi
+  if [[ -e "$work_dir/relay_dead" ]]; then
+    write_state failed "$relay_failed"
   fi
   rm -rf "$work_dir"
   write_state stopped "$stop_detail"
@@ -59,6 +81,44 @@ done
 # Replaces whatever the previous run left (stopped, failed) and builds the autopilot binary before messages flow.
 write_state disconnected starting
 
+# The relay owns stdout from here on (see the top). It stops this script when stdout goes away, and ends by itself
+# when the message loop closes its FIFO or this script is gone; its poll errors go to listen.log in the data
+# directory, never to stdout or stderr.
+mkfifo "$work_dir/out"
+bash "$scripts_dir/autopilot.sh" listen relay --from "$work_dir/out" --listener "$pid" 2>/dev/null &
+relay_pid=$!
+track "$relay_pid"
+
+# Watchdog, every 5 s, from before the Slack auth retries on. This script killed outright (no trap ran): stop the
+# children listed in the pids file, since they would otherwise run forever. The starting process gone (nobody reads
+# stdout): end this script normally, so its trap writes stopped; not armed when the parent was already gone at start
+# (PPID 1). The relay gone before the message loop finished (it failed to start, crashed, or was killed): nothing
+# would reach stdout any more, not even the loop's own start (its FIFO open waits for the relay), so end this script
+# with the state failed. A message arriving at that moment is lost; the agent's renewal catches it up.
+(
+  trap 'kill "$sleep_pid" 2>/dev/null; exit 0' TERM
+  while :; do
+    sleep 5 &
+    sleep_pid=$!
+    wait "$sleep_pid"
+    if ! ps -p "$pid" >/dev/null 2>&1; then
+      kill $(cat "$work_dir/pids" 2>/dev/null) 2>/dev/null
+      exit 0
+    fi
+    if [[ $parent -ne 1 ]] && ! ps -p "$parent" >/dev/null 2>&1; then
+      kill -TERM "$pid" 2>/dev/null
+      exit 0
+    fi
+    if ! ps -p "$relay_pid" >/dev/null 2>&1 && [[ ! -e "$work_dir/loop_done" && ! -e "$work_dir/exiting" ]]; then
+      : >"$work_dir/relay_dead"
+      kill -TERM "$pid" 2>/dev/null
+      exit 0
+    fi
+  done
+) &
+watchdog_pid=$!
+child_pids+=("$watchdog_pid")
+
 # auth test prints pretty JSON on stdout and errors on stderr. Final, never retried: the codes slackctl itself
 # treats as final (internal/listen/runner.go, plus enterprise_is_restricted) and its credential and setup errors
 # (internal/auth/resolver.go, store.go; internal/slack/client.go). Every other error is retried with backoff.
@@ -76,9 +136,9 @@ while :; do
   fi
   write_state disconnected "slackctl auth test: ${auth_text:-no output}"
   sleep "$delay" &
-  child_pids=("$!")
-  wait "$!"
-  child_pids=()
+  auth_sleep=$!
+  wait "$auth_sleep"
+  auth_sleep=""
   delay=$((delay * 2 > 60 ? 60 : delay * 2))
 done
 
@@ -87,12 +147,13 @@ while IFS=$'\t' read -r state detail; do
   write_state "$state" "$detail"
 done <"$work_dir/states" &
 writer_pid=$!
+echo "$writer_pid" >>"$work_dir/pids"
 exec 3>"$work_dir/states"
 
 # stdout and stderr share one FIFO so a disconnect line and the following _reconnected keep their order.
 slackctl listen --include-bots=false >"$work_dir/raw" 2>&1 3>&- &
 slack_pid=$!
-child_pids+=("$slack_pid")
+track "$slack_pid"
 
 jq -c --unbuffered -R --arg me "$me" '
   def log_prefix: "^\\[slackctl listen\\] [^ ]+ ";
@@ -109,10 +170,10 @@ jq -c --unbuffered -R --arg me "$me" '
     elif ((.text // "") | test("<!channel>|<!here>|<!everyone>"))
       then {kind:"ALL_REPORT_ONLY", channel, user, ts, thread_ts, text}
     else empty end' <"$work_dir/raw" >"$work_dir/events" 3>&- &
-child_pids+=("$!")
+track "$!"
 
-# The loop delivers messages; state writes go to the writer on fd 3. A dead writer must not stop delivery, so
-# SIGPIPE is ignored and a failed state write is dropped; a failed write to stdout (the monitor is gone) ends it.
+# The loop delivers messages to the relay; state writes go to the writer on fd 3. A dead writer must not stop
+# delivery, so SIGPIPE is ignored and a failed state write is dropped; a failed write to the relay ends it.
 # A drop logged only as "reconnecting in …" still starts an outage; it keeps the cause of an earlier line.
 (
   trap '' PIPE
@@ -145,34 +206,19 @@ child_pids+=("$!")
         ;;
     esac
   done <"$work_dir/events"
+  # Before the FIFO closes: the relay's coming exit is then the normal end, not a failure (see the watchdog).
+  : >"$work_dir/loop_done"
   exit "$fatal"
-) &
+) >"$work_dir/out" &
 loop_pid=$!
-child_pids+=("$loop_pid")
-
-# Watchdog, every 5 s. This script killed outright (no trap ran): stop the other children by PID, since they would
-# otherwise run and deliver forever. The starting process gone (nobody reads stdout): end this script normally, so
-# its trap writes stopped; not armed when the parent was already gone at start (PPID 1).
-(
-  trap 'kill "$sleep_pid" 2>/dev/null; exit 0' TERM
-  while :; do
-    sleep 5 &
-    sleep_pid=$!
-    wait "$sleep_pid"
-    if ! ps -p "$pid" >/dev/null 2>&1; then
-      kill "${child_pids[@]}" "$writer_pid" 2>/dev/null
-      exit 0
-    fi
-    if [[ $parent -ne 1 ]] && ! ps -p "$parent" >/dev/null 2>&1; then
-      kill -TERM "$pid" 2>/dev/null
-      exit 0
-    fi
-  done
-) &
-child_pids+=("$!")
+track "$loop_pid"
 
 wait "$loop_pid"
 status=$?
+# Without loop_done the loop stopped on a failed write: the relay is gone.
+[[ -e "$work_dir/loop_done" ]] || : >"$work_dir/relay_dead"
+# The loop closed the relay's FIFO: let the relay put the lines still in it on stdout before anything is stopped.
+wait "$relay_pid"
 # The loop failed (stdout is gone, or slackctl reported a final error): stop the rest now, by PID, in on_exit.
 if [[ $status -ne 0 ]]; then
   exit "$status"
