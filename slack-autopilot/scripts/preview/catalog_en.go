@@ -61,6 +61,8 @@ var catalogEn = map[string]string{
 	"body.reply":      "Reply",
 	"body.empty":      "No reply body",
 	"body.autoSendIn": "Auto-send in %s",
+	"body.question":   "They asked",
+	"body.context":    "Context",
 
 	"footer.searching": "/ %s▏ · %d found · Enter apply · Esc clear",
 	"footer.search":    "Search \"%s\" · %d found · / edit · Esc clear",
@@ -242,6 +244,8 @@ var catalogEn = map[string]string{
 	"card.stuck":             "Stuck sending — check Slack",
 	"card.new":               "New draft to review",
 	"card.waiting":           "Still waiting for review",
+	"card.asked":             "Q: %s",
+	"card.answer":            "A: %s",
 
 	"key.settings":              "settings",
 	"key.change":                "change",

@@ -81,16 +81,21 @@ Read the context before deciding: `slackctl message list <channel> --limit 6`, w
 
 **Draft console.** Replies that need the user's review first (by default: several messages, long replies, replies that take a position for the user, or anything you are not sure about) are not sent directly. Store them in the local SQLite database (`~/.slack-autopilot/autopilot.db`, or under `$SLACK_AUTOPILOT_HOME` if set) through the CLI:
 
-- Add a draft (pass the body with `--body -` and a heredoc to avoid quoting problems):
+- Add a draft (pass the question through `read` and the body with `--body -`, both as heredocs, to avoid quoting problems):
   ```bash
+  IFS= read -r -d '' question <<'QUESTION' || true
+  <the message you answer, verbatim>
+  QUESTION
   bash <skill dir>/scripts/autopilot.sh draft add \
     --to "<recipient>" --to-user "<U… of the person you answer>" \
     --channel "<D… or C…>" --thread-ts "<empty for top level>" \
     --source "<permalink>" --topic "<topic slug>" \
-    --context "<context>" --evidence "<evidence>" --body - <<'EOF'
+    --context "<context>" --evidence "<evidence>" \
+    --question "$question" --body - <<'EOF'
   <the text to send, including the signature>
   EOF
   ```
+- `--question` is the text of the message that triggered the reply, verbatim: no summary, no translation, Slack mrkdwn left as is. When the reply answers several messages, put them in order, one after another, separated by newlines. The console shows it above the reply and the reminder shows its first line; `draft update <id> --question` corrects it.
 - Always pass `--to-user` with the Slack user ID of the person whose message you answer (the event's sender); auto-send person rules match on it.
 - Reuse an existing console, or handle the user's "send / skip / change it to… / check…" in this session following `review-console.md`. Only after the user approves that specific draft, run `bash <skill dir>/scripts/autopilot.sh draft send <id>` (or `scripts/send-draft.sh <id>`) to send it and mark it `sent`. The one exception is a draft an auto-send rule the user set matches (see below).
 - When the user asks for another language, run `bash <skill dir>/scripts/autopilot.sh lang <code>` (`en`, `zh-Hans`, `zh-Hant`, `ja`, `ko`): it changes the console, the CLI's printed lines and the reminders, while `--json` output stays language-neutral, so always parse the JSON form.

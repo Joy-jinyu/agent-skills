@@ -217,6 +217,7 @@ CREATE TABLE IF NOT EXISTS autosend_rules (
 		{"drafts", "auto_send_cancelled", "auto_send_cancelled INTEGER NOT NULL DEFAULT 0"},
 		{"drafts", "claimed_at", "claimed_at TEXT NOT NULL DEFAULT ''"},
 		{"drafts", "claim_token", "claim_token TEXT NOT NULL DEFAULT ''"},
+		{"drafts", "question", "question TEXT NOT NULL DEFAULT ''"},
 		{"autosend_rules", "channel_name", "channel_name TEXT NOT NULL DEFAULT ''"},
 	} {
 		has, err := tableHasColumn(db, col.table, col.name)

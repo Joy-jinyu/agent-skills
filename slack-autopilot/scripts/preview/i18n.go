@@ -223,6 +223,13 @@ type notifyCard struct {
 // cardPreviewRunes caps the reply line in a card body; banners show about two lines.
 const cardPreviewRunes = 90
 
+// cardQuestionRunes and cardAnswerRunes cap the two body lines of a card for a draft with a question, so both fit
+// in a banner.
+const (
+	cardQuestionRunes = 60
+	cardAnswerRunes   = 60
+)
+
 // runNotifyCard prints one notification as JSON: autopilot notify card <kind> <id> [<to>]. A draft that cannot be
 // read still gets a card from the id and name, so an alert about a failed send is never lost.
 func runNotifyCard(root string, args []string) int {
@@ -258,6 +265,13 @@ func buildNotifyCard(kind, id, to string, d Draft, found bool) notifyCard {
 		return c
 	}
 	c.Title = joinMeta(to, d.channelTitle(), conversationKind(d))
+	if asked := firstTextLine(d.Question); asked != "" {
+		c.Body = T("card.asked", clipRunes(asked, cardQuestionRunes))
+		if line := firstTextLine(d.Body); line != "" {
+			c.Body = joinLines(c.Body, T("card.answer", clipRunes(line, cardAnswerRunes)))
+		}
+		return c
+	}
 	c.Body = d.Topic
 	if line := firstTextLine(d.Body); line != "" {
 		c.Body = joinLines(d.Topic, clipRunes(line, cardPreviewRunes))

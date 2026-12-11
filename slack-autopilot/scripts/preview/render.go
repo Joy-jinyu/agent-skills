@@ -228,6 +228,122 @@ func shortTime(d Draft) string {
 	return ""
 }
 
+// formatDraftView is the body viewport: the message being answered quoted above the reply. Older drafts without
+// it quote the context instead; with neither, the reply stands alone.
+func formatDraftView(d Draft, totalWidth int) string {
+	reply := formatDraftBody(d.Body, totalWidth)
+	label, quoted := T("body.question"), d.Question
+	if strings.TrimSpace(quoted) == "" {
+		label, quoted = T("body.context"), d.Context
+	}
+	if strings.TrimSpace(quoted) == "" {
+		return reply
+	}
+	return strings.Join([]string{
+		padLeftLine(styleBodyMetaLabel.Render(label), totalWidth),
+		formatQuotedText(quoted, totalWidth),
+		"",
+		padLeftLine(styleBodyMetaLabel.Render(T("body.reply")), totalWidth),
+		reply,
+	}, "\n")
+}
+
+// formatQuotedText shows text verbatim and muted behind a thin bar, wrapped to the width.
+func formatQuotedText(text string, totalWidth int) string {
+	const bar = "▎ "
+	w := max(10, innerWidth(totalWidth)) - ansi.StringWidth(bar)
+	prefix := strings.Repeat(" ", padX) + styleRule.Render(bar)
+	text = strings.NewReplacer("\r", "", "\t", "    ").Replace(text)
+	lines := strings.Split(trimBlankEdges(strings.Split(text, "\n")), "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		for _, wl := range wrapPlain(line, w) {
+			out = append(out, prefix+styleRowMeta.Render(wl))
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// wrapPlain wraps unstyled text to width columns. Unlike ansi.Wrap it may break between any two wide (CJK)
+// characters, so a Chinese sentence after a space fills the line instead of starting a new one; Latin words still
+// move whole to the next line, and a word wider than the line (a long URL) is cut where the line ends.
+func wrapPlain(line string, width int) []string {
+	var (
+		out          []string
+		cur          strings.Builder
+		curW, spaceW int
+		space        string
+	)
+	flush := func() {
+		out = append(out, cur.String())
+		cur.Reset()
+		curW, space, spaceW = 0, "", 0
+	}
+	put := func(unit string, w int) {
+		if curW > 0 && curW+spaceW+w > width {
+			flush()
+		}
+		if curW == 0 && spaceW+w > width {
+			space, spaceW = "", 0 // indentation that leaves no room for this piece is dropped, or the line would overflow and be clipped
+		}
+		if curW > 0 || len(out) == 0 {
+			cur.WriteString(space)
+			curW += spaceW
+		}
+		space, spaceW = "", 0
+		cur.WriteString(unit)
+		curW += w
+	}
+	for _, u := range plainUnits(line) {
+		uw := ansi.StringWidth(u)
+		switch {
+		case strings.TrimSpace(u) == "":
+			space, spaceW = space+u, spaceW+uw
+		case uw <= width:
+			put(u, uw)
+		default:
+			for _, r := range u {
+				put(string(r), ansi.StringWidth(string(r)))
+			}
+		}
+	}
+	if curW > 0 || len(out) == 0 {
+		flush()
+	}
+	return out
+}
+
+// plainUnits splits text into the pieces wrapPlain never breaks: runs of spaces, single wide characters and
+// words of other characters. Zero-width runes (combining marks, joiners) stay with the piece before them.
+func plainUnits(s string) []string {
+	var units []string
+	var cur strings.Builder
+	curKind := 0 // 0 none, 1 space, 2 word
+	for _, r := range s {
+		rw := ansi.StringWidth(string(r))
+		kind := 2
+		switch {
+		case rw == 0 && cur.Len() > 0:
+			cur.WriteRune(r)
+			continue
+		case r == ' ':
+			kind = 1
+		case rw > 1:
+			kind = 3
+		}
+		if cur.Len() > 0 && (kind != curKind || kind == 3) {
+			units = append(units, cur.String())
+			cur.Reset()
+		}
+		cur.WriteRune(r)
+		curKind = kind
+	}
+	if cur.Len() > 0 {
+		units = append(units, cur.String())
+	}
+	return units
+}
+
 func formatDraftBody(body string, totalWidth int) string {
 	if strings.TrimSpace(body) == "" {
 		return padLeftLine(styleRowMeta.Render(T("body.empty")), totalWidth)

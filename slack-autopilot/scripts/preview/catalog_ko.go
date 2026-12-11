@@ -60,6 +60,8 @@ var catalogKo = map[string]string{
 	"body.reply":      "답장",
 	"body.empty":      "답장 본문이 없습니다",
 	"body.autoSendIn": "%s 후 자동 전송",
+	"body.question":   "상대의 질문",
+	"body.context":    "맥락",
 
 	"footer.searching": "/ %s▏ · %d개 찾음 · Enter 적용 · Esc 지우기",
 	"footer.search":    "검색 '%s' · %d개 찾음 · / 수정 · Esc 지우기",
@@ -241,6 +243,8 @@ var catalogKo = map[string]string{
 	"card.stuck":             "전송이 멈춤 — Slack 확인",
 	"card.new":               "검토할 새 초안",
 	"card.waiting":           "초안이 검토를 기다리는 중",
+	"card.asked":             "질문: %s",
+	"card.answer":            "답장: %s",
 
 	"key.settings":              "설정",
 	"key.change":                "바꾸기",

@@ -61,6 +61,8 @@ var catalogZhHant = map[string]string{
 	"body.reply":      "回覆",
 	"body.empty":      "回覆內文是空的",
 	"body.autoSendIn": "%s後自動傳送",
+	"body.question":   "對方問",
+	"body.context":    "上下文",
 
 	"footer.searching": "/ %s▏ · 找到 %d 則 · Enter 套用 · Esc 清除",
 	"footer.search":    "搜尋「%s」 · 找到 %d 則 · / 修改 · Esc 清除",
@@ -242,6 +244,8 @@ var catalogZhHant = map[string]string{
 	"card.stuck":             "傳送卡住了，請查看 Slack",
 	"card.new":               "新草稿待審核",
 	"card.waiting":           "草稿仍在等待審核",
+	"card.asked":             "問：%s",
+	"card.answer":            "答：%s",
 
 	"key.settings":              "設定",
 	"key.change":                "變更",

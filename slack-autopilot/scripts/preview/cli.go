@@ -166,6 +166,7 @@ func cmdDraftAdd(root string, args []string) int {
 	topic := fs.String("topic", "", "short topic slug")
 	context := fs.String("context", "", "context section")
 	evidence := fs.String("evidence", "", "evidence section")
+	question := fs.String("question", "", "the triggering Slack message text, verbatim (may be multi-line, or - for stdin)")
 	body := fs.String("body", "", "draft body text (or '-' for stdin)")
 	file := fs.String("file", "", "read markdown draft from file (or '-' for stdin)")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -247,6 +248,14 @@ func cmdDraftAdd(root string, args []string) int {
 
 	if *toUser != "" {
 		draft.Meta.RecipientUser = *toUser
+	}
+	if *question != "" {
+		v, err := readStdinOrValue(*question)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		draft.Question = strings.TrimRight(v, "\n")
 	}
 	created, err := store.AddDraft(draft)
 	if err != nil {
@@ -415,6 +424,7 @@ func cmdDraftUpdate(root string, args []string) int {
 	source := fs.String("source", "", "new source")
 	context := fs.String("context", "", "new context")
 	evidence := fs.String("evidence", "", "new evidence")
+	question := fs.String("question", "", "new triggering message text, verbatim")
 	body := fs.String("body", "", "new body (or '-' for stdin)")
 	file := fs.String("file", "", "update from markdown file (or '-' for stdin)")
 	pos, err := parseFlagsAnyOrder(fs, args)
@@ -504,6 +514,14 @@ func cmdDraftUpdate(root string, args []string) int {
 			return 1
 		}
 		d.Evidence = v
+	}
+	if *question != "" {
+		v, err := readStdinOrValue(*question)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		d.Question = strings.TrimRight(v, "\n")
 	}
 	if *body != "" {
 		v, err := readStdinOrValue(*body)

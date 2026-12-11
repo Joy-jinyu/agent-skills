@@ -60,6 +60,8 @@ var catalogJa = map[string]string{
 	"body.reply":      "返信",
 	"body.empty":      "返信の本文がありません",
 	"body.autoSendIn": "%s後に自動送信",
+	"body.question":   "相手の質問",
+	"body.context":    "背景",
 
 	"footer.searching": "/ %s▏ · %d件 · Enter で確定 · Esc でクリア",
 	"footer.search":    "検索「%s」 · %d件 · / で編集 · Esc でクリア",
@@ -241,6 +243,8 @@ var catalogJa = map[string]string{
 	"card.stuck":             "送信が止まっています — Slack を確認",
 	"card.new":               "確認待ちの新しい下書き",
 	"card.waiting":           "下書きが確認を待っています",
+	"card.asked":             "質問：%s",
+	"card.answer":            "返信：%s",
 
 	"key.settings":              "設定",
 	"key.change":                "変更",

@@ -391,7 +391,7 @@ func (m *model) refreshViewportContent(resetTop bool) {
 		return
 	}
 	d := m.drafts[m.selectedIdx]
-	content := formatDraftBody(d.Body, m.viewport.Width)
+	content := formatDraftView(d, m.viewport.Width)
 	m.viewport.SetContent(content)
 	if resetTop {
 		m.viewport.GotoTop()

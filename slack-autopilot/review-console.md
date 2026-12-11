@@ -12,7 +12,7 @@ You are the user's Slack reply console. You may run in a separate session window
 
 1. List pending drafts: `autopilot.sh draft list --status pending`, one line each: number, recipient, one-line topic.
 2. Watch for new drafts with the runtime's background monitor (for example Claude Code's Monitor; without one, use a command session as in step 2 of `start` in `SKILL.md`): `autopilot.sh draft watch`, renewed every 30 minutes. Announce each new draft in one line.
-3. Draft numbers always follow the `pending` order, the same as the preview panel. When the user picks one, run `autopilot.sh draft current <id>`. If the preview panel is open it switches to that draft and shows the full text, so a one-line summary in the conversation is enough, and the panel refreshes after edits. Without a preview panel, paste the full text in the conversation.
+3. Draft numbers always follow the `pending` order, the same as the preview panel. When the user picks one, run `autopilot.sh draft current <id>`. If the preview panel is open it switches to that draft and shows the full text below the message it answers, so a one-line summary in the conversation is enough, and the panel refreshes after edits. Without a preview panel, paste the full text in the conversation.
 
 ## Preview panel (the user operates it directly, not through you)
 

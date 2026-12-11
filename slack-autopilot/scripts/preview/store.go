@@ -53,6 +53,7 @@ type Draft struct {
 	Topic      string    `json:"topic"`
 	Status     string    `json:"status"`
 	Context    string    `json:"context,omitempty"`
+	Question   string    `json:"question,omitempty"` // the triggering Slack message text, verbatim
 	Evidence   string    `json:"evidence,omitempty"`
 	Body       string    `json:"body"`
 	SentTS     string    `json:"sent_ts,omitempty"`
@@ -412,14 +413,14 @@ func (s *Store) AddDraft(input Draft) (Draft, error) {
 			id, seq, topic, recipient, channel, thread_ts, source,
 			context, evidence, body, status, sent_ts, sent_at,
 			created_at, updated_at, legacy_file,
-			recipient_user, auto_send_at, auto_send_cancelled
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			recipient_user, auto_send_at, auto_send_cancelled, question
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		input.ID, input.Seq, input.Topic, input.Meta.To, input.Meta.Channel,
 		input.Meta.ThreadTS, input.Meta.Source, input.Context, input.Evidence,
 		input.Body, input.Status, input.SentTS, input.SentAt,
 		input.Meta.Created, input.UpdatedAt, input.LegacyFile,
-		input.Meta.RecipientUser, input.AutoSendAt, input.AutoSendCancelled,
+		input.Meta.RecipientUser, input.AutoSendAt, input.AutoSendCancelled, input.Question,
 	)
 	if err != nil {
 		return Draft{}, err
@@ -455,7 +456,7 @@ func (s *Store) GetDraft(id string) (Draft, error) {
 const draftColumns = `id, seq, topic, recipient, channel, thread_ts, source,
 	context, evidence, body, status, sent_ts, sent_at,
 	created_at, updated_at, legacy_file,
-	recipient_user, auto_send_at, auto_send_cancelled, claimed_at, claim_token,
+	recipient_user, auto_send_at, auto_send_cancelled, claimed_at, claim_token, question,
 	COALESCE((SELECT name FROM channel_names WHERE channel_names.id = drafts.channel), '')`
 
 type rowScanner interface {
@@ -468,7 +469,7 @@ func scanDraft(r rowScanner) (Draft, error) {
 		&d.ID, &d.Seq, &d.Topic, &d.Meta.To, &d.Meta.Channel, &d.Meta.ThreadTS, &d.Meta.Source,
 		&d.Context, &d.Evidence, &d.Body, &d.Status, &d.SentTS, &d.SentAt,
 		&d.Meta.Created, &d.UpdatedAt, &d.LegacyFile,
-		&d.Meta.RecipientUser, &d.AutoSendAt, &d.AutoSendCancelled, &d.ClaimedAt, &d.claimToken,
+		&d.Meta.RecipientUser, &d.AutoSendAt, &d.AutoSendCancelled, &d.ClaimedAt, &d.claimToken, &d.Question,
 		&d.channelName,
 	)
 	d.SendingStuck = sendingStuck(d, time.Now())
@@ -615,13 +616,13 @@ func (s *Store) UpdateDraft(d Draft) error {
 		SET auto_send_cancelled = CASE WHEN body = ? AND channel = ? AND thread_ts = ? THEN auto_send_cancelled ELSE 1 END,
 		    auto_send_at = CASE WHEN body = ? AND channel = ? AND thread_ts = ? THEN auto_send_at ELSE '' END,
 		    recipient = ?, channel = ?, thread_ts = ?, source = ?,
-		    context = ?, evidence = ?, body = ?, updated_at = ?
+		    context = ?, evidence = ?, body = ?, question = ?, updated_at = ?
 		WHERE id = ? AND status = 'pending'
 	`,
 		d.Body, d.Meta.Channel, d.Meta.ThreadTS,
 		d.Body, d.Meta.Channel, d.Meta.ThreadTS,
 		d.Meta.To, d.Meta.Channel, d.Meta.ThreadTS, d.Meta.Source,
-		d.Context, d.Evidence, d.Body, nowTimestamp(), d.ID,
+		d.Context, d.Evidence, d.Body, d.Question, nowTimestamp(), d.ID,
 	)
 	if err != nil {
 		return err

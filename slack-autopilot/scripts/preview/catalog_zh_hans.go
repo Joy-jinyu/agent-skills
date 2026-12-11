@@ -60,6 +60,8 @@ var catalogZhHans = map[string]string{
 	"body.reply":      "回复",
 	"body.empty":      "回复正文为空",
 	"body.autoSendIn": "%s后自动发送",
+	"body.question":   "对方问",
+	"body.context":    "上下文",
 
 	"footer.searching": "/ %s▏ · 找到 %d 条 · Enter 确定 · Esc 清除",
 	"footer.search":    "搜索“%s” · 找到 %d 条 · / 修改 · Esc 清除",
@@ -241,6 +243,8 @@ var catalogZhHans = map[string]string{
 	"card.stuck":             "发送卡住了，请查看 Slack",
 	"card.new":               "新草稿待审核",
 	"card.waiting":           "草稿仍在等待审核",
+	"card.asked":             "问：%s",
+	"card.answer":            "答：%s",
 
 	"key.settings":              "设置",
 	"key.change":                "更改",
