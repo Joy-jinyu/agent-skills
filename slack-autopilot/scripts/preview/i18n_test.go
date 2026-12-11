@@ -129,6 +129,21 @@ func layoutStore(t *testing.T) *Store {
 	return store
 }
 
+// mustHaveLine checks whole lines (trimmed), for group headers like "DM · 1" that a row's time ("· 18:53") would
+// otherwise also match.
+func mustHaveLine(t *testing.T, view, label string, wants ...string) {
+	t.Helper()
+	lines := map[string]bool{}
+	for _, l := range strings.Split(view, "\n") {
+		lines[strings.TrimSpace(l)] = true
+	}
+	for _, w := range wants {
+		if !lines[w] {
+			t.Fatalf("%s: no line %q:\n%s", label, w, view)
+		}
+	}
+}
+
 func mustContain(t *testing.T, view, label string, wants ...string) {
 	t.Helper()
 	for _, w := range wants {
@@ -169,7 +184,7 @@ func TestEveryLanguageFits80x24(t *testing.T) {
 			m = press(m, "m")
 			mustContain(t, screen(t, m, w, h), "grouped", m.group.label(), "Bob · 1")
 			m = press(m, "m", "m")
-			mustContain(t, screen(t, m, w, h), "by kind", T("kind.dm")+" · 1", T("kind.channel")+" · 1")
+			mustHaveLine(t, screen(t, m, w, h), "by kind", T("kind.dm")+" · 1", T("kind.channel")+" · 2")
 			m = press(m, "m", "m", "z")
 			mustContain(t, screen(t, m, w, h), "full list", T("header.fullList"))
 			m = press(m, "z")

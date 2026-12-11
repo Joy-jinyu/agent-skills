@@ -142,9 +142,7 @@ func TestGroupModesKeepOrdinalsAndPersist(t *testing.T) {
 		t.Fatalf("date grouping missing Today header:\n%s", view)
 	}
 	m = press(m, "m") // by conversation
-	if view = screen(t, m, 70, 40); !strings.Contains(view, "DM · 2") || !strings.Contains(view, "Thread · 1") {
-		t.Fatalf("kind grouping headers missing:\n%s", view)
-	}
+	mustHaveLine(t, screen(t, m, 70, 40), "kind grouping headers", "DM · 2", "Channel · 1")
 	m = press(m, "m") // by channel
 	if view = screen(t, m, 70, 40); !strings.Contains(view, "D001 · 2") || !strings.Contains(view, "C900 · 1") {
 		t.Fatalf("channel grouping headers missing:\n%s", view)

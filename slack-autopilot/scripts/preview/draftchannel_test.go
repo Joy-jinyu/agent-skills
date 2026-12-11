@@ -210,7 +210,7 @@ func TestDMThreadReplyKeepsDM(t *testing.T) {
 		t.Fatal(err)
 	}
 	view = screen(t, sized(newModel(store, nil), w, h), w, h)
-	mustContain(t, view, "grouped by kind", T("kind.dm")+" · 1")
+	mustHaveLine(t, view, "grouped by kind", T("kind.dm")+" · 1")
 	for _, line := range strings.Split(view, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), T("kind.thread")+" · ") {
 			t.Fatalf("a thread reply is not a group of its own:\n%s", view)
