@@ -2,6 +2,7 @@ package main
 
 import (
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -318,13 +319,17 @@ func (m model) settingLabelValue(row settingRow) (label, value string) {
 	return settingsRuleLabel(row.rule), value
 }
 
-// settingsLines renders the sections and rows; sel is the cursor row's line index.
-func (m model) settingsLines() (lines []string, sel int) {
+// settingsLines renders the sections and rows; sel is the cursor row's line index and top the number of lines the
+// listener section takes at the top, with its blank separator.
+func (m model) settingsLines() (lines []string, sel, top int) {
 	headings := map[settingKind]string{
 		settingLanguage:  T("settings.general"),
 		settingReminders: T("settings.reminders"),
 		settingAutosend:  T("settings.autosend"),
 	}
+	// The read-only listener status comes first: it is what a user opening Settings to check the connection reads.
+	lines = m.listenInfoLines(time.Now())
+	top = len(lines) + 1
 	for i, row := range m.settingRows() {
 		if h, ok := headings[row.kind]; ok {
 			if len(lines) > 0 {
@@ -345,7 +350,7 @@ func (m model) settingsLines() (lines []string, sel int) {
 	if len(m.autosend.rules) == 0 {
 		lines = append(lines, padLeftLine("  "+styleRowMeta.Render(T("settings.noRules")), m.width))
 	}
-	return lines, sel
+	return lines, sel, top
 }
 
 // settingLine is one row: label on the left, value right-aligned; the label gives way when both do not fit.
@@ -393,8 +398,16 @@ func (m model) settingsShortcuts() []shortcutItem {
 func (m model) renderSettings(headerLines []string) string {
 	bodyHeight := max(1, m.height-len(headerLines)-3)
 	body := []string{padLeftLine(styleHeaderTitle.Render(T("settings.title")), m.width), ""}
-	lines, sel := m.settingsLines()
-	body = append(body, windowLines(lines, sel, sel, bodyHeight-len(body))...)
+	lines, sel, top := m.settingsLines()
+	// The page starts at the top (the listener section) whenever the cursor row fits below it. Scrolled further,
+	// the window never starts inside the listener section: all of it or none of it.
+	h := bodyHeight - len(body)
+	start := 0
+	if len(lines) > h && sel >= h {
+		start = min(max(sel-(h-1)/2, 0), len(lines)-h)
+		start = max(start, top)
+	}
+	body = append(body, lines[start:min(len(lines), start+h)]...)
 	if len(body) > bodyHeight {
 		body = body[:bodyHeight]
 	}

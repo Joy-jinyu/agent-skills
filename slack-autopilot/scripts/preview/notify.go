@@ -73,6 +73,12 @@ func stepPreset(presets []int, cur, step int) int {
 }
 
 func formatInterval(seconds int) string {
+	if seconds >= 3600 && seconds%60 == 0 {
+		if seconds%3600 == 0 {
+			return T("dur.hour", seconds/3600)
+		}
+		return T("dur.hourMin", seconds/3600, seconds%3600/60)
+	}
 	if seconds%60 == 0 {
 		return T("dur.min", seconds/60)
 	}

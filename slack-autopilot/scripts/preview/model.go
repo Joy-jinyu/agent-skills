@@ -80,8 +80,12 @@ type model struct {
 
 	autosend    autosendConfig
 	autoSending bool
+	listen      listenStatus
 	dmLookup    string // draft ID whose DM partner lookup is in flight
 	langErr     string // last language load error, shown once
+
+	deadPID  int       // a dead listener's pid, as first seen by this console (see syncListen)
+	deadSeen time.Time // when this console first saw deadPID dead
 
 	// namesBackfilled: the once-per-session lookup of unnamed channels has started.
 	namesBackfilled bool
@@ -145,6 +149,7 @@ func (m *model) reloadDrafts(resetScrollIfChanged bool) {
 	m.syncLanguage()
 	m.syncNotifySettings()
 	m.syncAutosend()
+	m.syncListen()
 	m.syncSettingsPage()
 	m.rebuildView(resetScrollIfChanged)
 }
@@ -929,12 +934,11 @@ func (m model) View() string {
 	if m.activeBox != boxPending {
 		mode = T("header.history")
 	}
-	meta := mode + " · " + m.notifyLabel()
+	metaParts := []string{mode, m.notifyLabel()}
 	if l := m.autosendLabel(); l != "" {
-		meta += " · " + l
+		metaParts = append(metaParts, l)
 	}
-	rightMeta := styleHeaderMeta.Render(meta)
-	lines = append(lines, renderHeaderRow(styleHeaderTitle.Render(T("header.title")), rightMeta, m.width))
+	lines = append(lines, headerRow(styleHeaderTitle.Render(T("header.title")), m.listen, metaParts, time.Now(), m.width))
 
 	// 2) Tabs bar
 	var viewMeta []string

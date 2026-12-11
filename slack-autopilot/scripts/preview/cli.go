@@ -44,6 +44,8 @@ func runCLI(root string, args []string) int {
 		return runAutosendCLI(root, args[1:])
 	case "lang":
 		return runLangCLI(root, args[1:])
+	case "listen":
+		return runListenCLI(root, args[1:])
 	case "-h", "--help", "help":
 		printRootUsage()
 		return 0
@@ -91,7 +93,12 @@ Commands:
   autosend due          Send drafts whose countdown has ended (--json)
   notify message <kind> [<id> [<to>]]
                         Print a review-nag.sh notification in the console language
-  lang [<code>]         Show or set the console and CLI language (en|zh-Hans|zh-Hant|ja|ko; --json)`)
+  lang [<code>]         Show or set the console and CLI language (en|zh-Hans|zh-Hant|ja|ko; --json)
+  listen [status]       Show the Slack listener's connection state and last gap (--json)
+  listen state <connected|disconnected|stopped|failed> [--detail text] [--pid N]
+                        Record the listener state (written by listen.sh)
+  listen checked --at <UTC>|--clear
+                        Record the end of the last catch-up, or forget it on a deliberate stop`)
 }
 
 func parseFlagsAnyOrder(fs *flag.FlagSet, args []string) ([]string, error) {
