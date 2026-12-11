@@ -101,6 +101,9 @@ func runNotifyCLI(root string, args []string) int {
 	if len(args) > 0 && args[0] == "message" {
 		return runNotifyMessage(root, args[1:])
 	}
+	if len(args) > 0 && args[0] == "card" {
+		return runNotifyCard(root, args[1:])
+	}
 	fs := flag.NewFlagSet("notify", flag.ContinueOnError)
 	homeFlag := fs.String("home", root, "autopilot data directory")
 	jsonFlag := fs.Bool("json", false, "output JSON")

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Sends a terminal notification (OSC 9, shown by iTerm2 and similar) as soon as a draft appears in the pending queue
+# Sends a notification as soon as a draft appears in the pending queue
 # (or changes), then repeats at the reminder interval while it stays pending. The switch and the interval live in the
 # database (`autopilot.sh notify`, or N / i in the console) and are re-read every loop.
-# The notification is written straight to a tmux client's tty (no allow-passthrough needed): the client of
+# On macOS with swiftc it is a native notification under the skill's own name and icon (scripts/notifier.sh), split into
+# who and where, what happened, and the draft; a click brings the draft console forward. Otherwise it is a terminal
+# notification (OSC 9, shown by iTerm2 and similar) written straight to a tmux client's tty: the client of
 # $NAG_SESSION if set, otherwise the most recently active client; without tmux it falls back to a macOS notification.
 # Every loop it also sends drafts whose auto-send countdown has ended (`autopilot.sh autosend due`) and notifies each one.
 # Drafts being sent get no review reminder; once stuck in sending (5 min or more) it asks the user to check Slack instead.
@@ -42,12 +44,51 @@ nag_text() {
 # notify_kind looks up the text for a kind and sends it. If the lookup fails (an older binary, a failed rebuild),
 # it still sends a plain English line, so failed / uncertain auto-send alerts are never lost.
 notify_kind() {
+  native_notify "$@" && return 0
   local msg
   if ! msg="$(nag_text "$@")" || [ -z "$msg" ]; then
     echo "$(date +%T) no notification text for: $*; sending a plain one"
     msg="Slack draft console: ${1:-} · ${2:-} (${3:-})"
   fi
   notify "$msg"
+}
+
+# console_target is the tmux pane running the draft console (session:window.pane), empty when none is open.
+console_target() {
+  tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index} #{pane_current_command}' 2>/dev/null |
+    awk '$2 == "autopilot" { print $1; exit }'
+}
+
+# terminal_open_cmd brings the user's terminal forward: the app that started this session when it is known, else iTerm,
+# else Terminal.
+terminal_open_cmd() {
+  local id="${__CFBundleIdentifier:-}"
+  if [ -n "$id" ] && [ "$id" != com.apple.ScriptEditor2 ]; then
+    printf 'open -b %q' "$id"
+  else
+    printf 'open -b com.googlecode.iterm2 2>/dev/null || open -a Terminal'
+  fi
+}
+
+# native_notify sends a card (who and where, what happened, the draft) through scripts/notifier.sh under the skill's
+# own icon; a click brings the draft console forward. It fails when the app is unavailable, so the caller falls back.
+native_notify() {
+  [ "$(uname -s)" = Darwin ] && command -v swiftc >/dev/null 2>&1 || return 1
+  local card title subtitle body target tmux_bin click=""
+  card="$(bash "$scripts_dir/autopilot.sh" notify card "$@" 2>/dev/null)" && [ -n "$card" ] || return 1
+  title="$(printf '%s' "$card" | jq -r '.title' 2>/dev/null)" || return 1
+  subtitle="$(printf '%s' "$card" | jq -r '.subtitle' 2>/dev/null)" || return 1
+  body="$(printf '%s' "$card" | jq -r '.body' 2>/dev/null)" || return 1
+  target="$(console_target)"
+  tmux_bin="$(command -v tmux 2>/dev/null)"
+  if [ -n "$target" ] && [ -n "$tmux_bin" ]; then
+    # A click relaunches the app from Notification Center with launchd's PATH, which has no Homebrew: use tmux's
+    # absolute path. The terminal that runs this script is brought forward, else iTerm, else Terminal.
+    printf -v click '%q switch-client -t %q 2>/dev/null; %q select-window -t %q; %q select-pane -t %q; %s' \
+      "$tmux_bin" "$target" "$tmux_bin" "$target" "$tmux_bin" "$target" "$(terminal_open_cmd)"
+  fi
+  bash "$scripts_dir/notifier.sh" send "$title" "$subtitle" "$body" "draft-${2:-}" "$click" || return 1
+  echo "$(date +%T) notified via the notifier app: $1 ${2:-}"
 }
 
 notify() {

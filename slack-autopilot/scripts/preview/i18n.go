@@ -213,6 +213,82 @@ func runNotifyMessage(root string, args []string) int {
 	return 0
 }
 
+// notifyCard is a desktop notification split the way macOS shows it: who and where, what happened, and the draft.
+type notifyCard struct {
+	Title    string `json:"title"`
+	Subtitle string `json:"subtitle"`
+	Body     string `json:"body"`
+}
+
+// cardPreviewRunes caps the reply line in a card body; banners show about two lines.
+const cardPreviewRunes = 90
+
+// runNotifyCard prints one notification as JSON: autopilot notify card <kind> <id> [<to>]. A draft that cannot be
+// read still gets a card from the id and name, so an alert about a failed send is never lost.
+func runNotifyCard(root string, args []string) int {
+	if len(args) < 2 || len(args) > 3 || !isNagKind(args[0]) || args[0] == "title" {
+		fmt.Fprintf(os.Stderr, "usage: autopilot notify card <kind> <id> [<to>] (kinds: %s)\n", strings.Join(nagKinds[1:], ", "))
+		return 2
+	}
+	kind, id, to := args[0], args[1], ""
+	if len(args) == 3 {
+		to = args[2]
+	}
+	var d Draft
+	found := false
+	if store, err := openStore(root); err == nil {
+		_ = applyStoredLanguage(store)
+		d, err = store.GetDraft(id)
+		found = err == nil
+		store.Close()
+	}
+	out, _ := json.Marshal(buildNotifyCard(kind, id, to, d, found))
+	fmt.Println(string(out))
+	return 0
+}
+
+func buildNotifyCard(kind, id, to string, d Draft, found bool) notifyCard {
+	if to == "" && found {
+		to = d.Meta.To
+	}
+	c := notifyCard{Subtitle: T("card." + kind)}
+	if !found {
+		c.Title = fallback(to, id)
+		c.Body = id
+		return c
+	}
+	c.Title = joinMeta(to, d.channelTitle(), conversationKind(d))
+	c.Body = d.Topic
+	if line := firstTextLine(d.Body); line != "" {
+		c.Body = joinLines(d.Topic, clipRunes(line, cardPreviewRunes))
+	}
+	return c
+}
+
+func firstTextLine(s string) string {
+	for _, l := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(l); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func clipRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}
+
+func joinLines(a, b string) string {
+	if a == "" {
+		return b
+	}
+	return a + "\n" + b
+}
+
 func isNagKind(kind string) bool {
 	for _, k := range nagKinds {
 		if k == kind {

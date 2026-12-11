@@ -90,6 +90,9 @@ func TestSourceKeysExist(t *testing.T) {
 	for _, k := range nagKinds {
 		keys = append(keys, "nag."+k)
 	}
+	for _, k := range nagKinds[1:] {
+		keys = append(keys, "card."+k)
+	}
 	for _, k := range keys {
 		if _, ok := languages[0].catalog[k]; !ok {
 			t.Errorf("key %q is used but not in the English catalog", k)
