@@ -48,6 +48,8 @@ func runCLI(root string, args []string) int {
 		return runListenCLI(root, args[1:])
 	case "task":
 		return runTaskCLI(root, args[1:])
+	case "wake":
+		return runWakeCLI(root, args[1:])
 	case "-h", "--help", "help":
 		printRootUsage()
 		return 0
@@ -72,7 +74,7 @@ func printRootUsage() {
 
 Commands:
   preview               Open the draft review TUI (default)
-  draft add             Add a pending draft to SQLite
+  draft add             Add a pending draft to SQLite (--no-autosend: never auto-send it)
   draft list            List drafts (--status pending|sent|skipped|all)
   draft show [id]       Show a draft (defaults to the current draft)
   draft current [id]    Get or set the current draft ID
@@ -112,7 +114,11 @@ Commands:
   task list [--status queued,running|done|failed|active|all] · task show <task-id> (--json)
   task pending-events [--reset]
                         Print queued tasks not printed yet as autopilot_task lines
-  task notify-due       Finished tasks not notified yet, marked notified (--json, for review-nag.sh)`)
+  task notify-due       Finished tasks not notified yet, marked notified (--json, for review-nag.sh)
+  wake [list]           Show the wake words (--json); posting one in Slack asks the agent for a reply draft
+  wake add|remove <word>
+                        Add a wake word (no spaces, at most 32 characters) or remove one (any letter case)
+  wake reset            Back to the default wake word, @autopilot`)
 }
 
 func parseFlagsAnyOrder(fs *flag.FlagSet, args []string) ([]string, error) {
@@ -184,6 +190,7 @@ func cmdDraftAdd(root string, args []string) int {
 	body := fs.String("body", "", "draft body text (or '-' for stdin)")
 	file := fs.String("file", "", "read markdown draft from file (or '-' for stdin)")
 	asJSON := fs.Bool("json", false, "output JSON")
+	noAutosend := fs.Bool("no-autosend", false, "never auto-send this draft, whatever the rules (it waits for the user's send)")
 	if _, err := parseFlagsAnyOrder(fs, args); err != nil {
 		return 2
 	}
@@ -271,6 +278,8 @@ func cmdDraftAdd(root string, args []string) int {
 		}
 		draft.Question = strings.TrimRight(v, "\n")
 	}
+	// Saved with the insert, so no countdown ever starts, as after `autosend cancel`.
+	draft.AutoSendCancelled = *noAutosend
 	created, err := store.AddDraft(draft)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to save draft: %v\n", err)

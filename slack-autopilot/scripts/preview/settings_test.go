@@ -198,8 +198,8 @@ func TestSettingsRemoveRuleNeedsConfirmation(t *testing.T) {
 	}
 	view := screen(t, m, 80, 24)
 	mustContain(t, view, "removed", "✓ Auto-send off for Alice · 1 countdown cleared", "No rules · press a / A on a draft, or autopilot.sh autosend add all")
-	if !strings.Contains(lineWith(view, "›"), "Delay") {
-		t.Fatalf("cursor should move to the last row left:\n%s", view)
+	if !strings.Contains(lineWith(view, "›"), "@autopilot") {
+		t.Fatalf("cursor should stay in place, on the next row (the first wake word):\n%s", view)
 	}
 }
 
@@ -301,7 +301,7 @@ func TestSettingsFits80x24(t *testing.T) {
 					}
 				}
 				if n > 0 {
-					m = press(m, "d")
+					m = press(onRow(press(m, ","), rowFirstRule+n-1), "d")
 					mustContain(t, screen(t, m, w, h), "confirm", T("settings.confirmRemove", fmt.Sprintf("Member %d", n)))
 				}
 			})

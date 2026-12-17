@@ -3,6 +3,9 @@
 # (for example Claude Code's Monitor or a Codex command session).
 # kind=REPLY_OK         an @mention of the user or a direct message (may be answered by the rules)
 # kind=ALL_REPORT_ONLY  @channel / @here / @everyone (report only, never reply)
+# kind=WAKE             the user's own message (not an edit, nor a draft the autopilot posted) holding a wake word (`autopilot.sh wake list`): draft a
+#                       reply for that conversation. The message loop hands every own message to the relay, which
+#                       checks the current wake words per message and drops the rest, so changes need no restart.
 # type=autopilot_task   the user handed a draft's task to the agent from the console (polled every 3 s, from the
 #                       start, also while Slack auth is retried); queued tasks are printed again when the listener
 #                       starts. Task requests reach the agent only while a listener runs.
@@ -104,6 +107,15 @@ task_poll_ms="$(knob_ms SLACK_AUTOPILOT_LISTEN_TASK_POLL_MS "")" || exit 1
 # Replaces whatever the previous run left (stopped, failed) and builds the autopilot binary before messages flow.
 write_state disconnected starting
 
+# A binary without wake words (exit 2: unknown subcommand) has an old relay too, which would print the user's own
+# messages; refuse it. Other failures (a store error) are left to the relay's log.
+wake_status=0
+bash "$scripts_dir/autopilot.sh" wake list --json >/dev/null 2>&1 || wake_status=$?
+if [[ $wake_status -eq 2 ]]; then
+  write_state failed "the autopilot binary is older than these scripts (no wake words); run: bash $scripts_dir/autopilot.sh --rebuild"
+  exit 1
+fi
+
 # The relay owns stdout from here on (see the top). It stops this script when stdout goes away, and ends by itself
 # when the message loop closes its FIFO or this script is gone; its poll errors go to listen.log in the data
 # directory, never to stdout or stderr.
@@ -188,7 +200,11 @@ jq -c --unbuffered -R --arg me "$me" '
       else {type:"_log", error:(.line | sub(log_prefix; "") | gsub("\t"; " "))} end
     elif (.type // "" | startswith("_")) then {type, error:((.error // "") | gsub("[\t\n]"; " "))}
     elif .type != "message" then empty
-    elif .user == $me then empty
+    elif .user == $me then
+      # Edits arrive as subtype message_changed and never qualify.
+      if ((.subtype // "") as $s | ["", "thread_broadcast", "file_share", "me_message"] | index([$s]))
+          and .bot_id == null and (.text // "") != ""
+        then {kind:"_self", channel, user, ts, thread_ts, text} else empty end
     elif ((.text // "") | contains("<@" + $me + ">")) or ((.channel // "") | startswith("D"))
       then {kind:"REPLY_OK", channel, user, ts, thread_ts, text}
     elif ((.text // "") | test("<!channel>|<!here>|<!everyone>"))

@@ -144,11 +144,14 @@ func (m *model) submitTask() {
 	m.reloadDrafts(false)
 }
 
-// taskInputLine is the status line while typing a task: the prompt, then the text with the end kept in view.
+// taskInputLine is the status line while typing a task.
 func (m model) taskInputLine() string {
-	prompt := T("footer.taskInput")
-	room := innerWidth(m.width) - ansi.StringWidth(prompt) - 1
-	text := m.taskNote
+	return inputLine(T("footer.taskInput"), m.taskNote, m.width)
+}
+
+// inputLine is a one-line input on the status line: the prompt, then the text with the end kept in view.
+func inputLine(prompt, text string, width int) string {
+	room := innerWidth(width) - ansi.StringWidth(prompt) - 1
 	if ansi.StringWidth(text) > room && room > 1 {
 		// Whole runes off the front: a wide character must not leave the line one column too long.
 		r := []rune(text)

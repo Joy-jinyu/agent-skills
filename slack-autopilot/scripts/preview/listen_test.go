@@ -272,6 +272,7 @@ var autopilotBuild struct {
 	once  sync.Once
 	root  string
 	cache string
+	bin   string
 	err   error
 }
 
@@ -291,7 +292,16 @@ func buildAutopilot(t *testing.T) string {
 			return
 		}
 		b.cache = filepath.Join(b.root, "cache")
-		build := exec.Command("go", "build", "-o", filepath.Join(b.cache, "slack-autopilot", "autopilot"), ".")
+		// autopilot.sh names the binary's path (one per scripts directory) without building anything.
+		where := exec.Command("bash", filepath.Join("..", "autopilot.sh"), "--print-bin")
+		where.Env = append(os.Environ(), "XDG_CACHE_HOME="+b.cache)
+		out, err := where.Output()
+		if err != nil {
+			b.err = fmt.Errorf("autopilot.sh --print-bin: %v", err)
+			return
+		}
+		b.bin = strings.TrimSpace(string(out))
+		build := exec.Command("go", "build", "-o", b.bin, ".")
 		if out, err := build.CombinedOutput(); err != nil {
 			b.err = fmt.Errorf("build: %v\n%s", err, out)
 		}
@@ -1412,7 +1422,7 @@ func TestListenDeliversTasksWhileAuthRetries(t *testing.T) {
 func TestRelayPollErrorsGoToTheLog(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
-	cache := buildAutopilot(t)
+	buildAutopilot(t)
 	home := filepath.Join(tmp, "home")
 	if err := os.MkdirAll(filepath.Join(home, "autopilot.db"), 0o755); err != nil { // a directory: the store cannot open
 		t.Fatal(err)
@@ -1423,7 +1433,7 @@ func TestRelayPollErrorsGoToTheLog(t *testing.T) {
 	}
 	listener := startFakeListener(t)
 	const poll = 50 * time.Millisecond
-	cmd := exec.Command(filepath.Join(cache, "slack-autopilot", "autopilot"), "listen", "relay", "--home", home,
+	cmd := exec.Command(autopilotBuild.bin, "listen", "relay", "--home", home,
 		"--from", fifo, "--listener", strconv.Itoa(listener.Process.Pid), "--poll", poll.String())
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -1461,7 +1471,7 @@ func TestRelayPollErrorsGoToTheLog(t *testing.T) {
 func TestRelayMarksTaskOnlyAfterWriting(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
-	cache := buildAutopilot(t)
+	buildAutopilot(t)
 	home := filepath.Join(tmp, "home")
 	store, err := openStore(home)
 	if err != nil {
@@ -1480,7 +1490,7 @@ func TestRelayMarksTaskOnlyAfterWriting(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = r.Close() // nobody reads stdout
-	cmd := exec.Command(filepath.Join(cache, "slack-autopilot", "autopilot"), "listen", "relay", "--home", home,
+	cmd := exec.Command(autopilotBuild.bin, "listen", "relay", "--home", home,
 		"--from", fifo, "--listener", strconv.Itoa(listener.Process.Pid))
 	cmd.Stdout = w
 	if err := cmd.Start(); err != nil {
@@ -1514,6 +1524,13 @@ func TestRelayMarksTaskOnlyAfterWriting(t *testing.T) {
 // `listen relay` runs relay (a shell snippet). It returns the copied listen.sh.
 func fakeRelayScripts(t *testing.T, scripts, relay string) string {
 	t.Helper()
+	return fakeAutopilotScripts(t, scripts, "if [ \"$1 $2\" = \"listen relay\" ]; then\n"+relay+"\nfi")
+}
+
+// fakeAutopilotScripts copies listen.sh into a temp scripts directory whose autopilot.sh runs intercept (a shell
+// snippet seeing the arguments) and then the real autopilot.sh. It returns the copied listen.sh.
+func fakeAutopilotScripts(t *testing.T, scripts, intercept string) string {
+	t.Helper()
 	dir := t.TempDir()
 	src, err := os.ReadFile(filepath.Join(scripts, "listen.sh"))
 	if err != nil {
@@ -1522,7 +1539,7 @@ func fakeRelayScripts(t *testing.T, scripts, relay string) string {
 	if err := os.WriteFile(filepath.Join(dir, "listen.sh"), src, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	wrapper := "#!/usr/bin/env bash\nif [ \"$1 $2\" = \"listen relay\" ]; then\n" + relay + "\nfi\nexec bash \"$AP\" \"$@\"\n"
+	wrapper := "#!/usr/bin/env bash\n" + intercept + "\nexec bash \"$AP\" \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "autopilot.sh"), []byte(wrapper), 0o755); err != nil {
 		t.Fatal(err)
 	}

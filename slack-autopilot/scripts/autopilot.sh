@@ -1,21 +1,32 @@
 #!/usr/bin/env bash
 # Single CLI entry point for slack-autopilot: builds the Go binary when its sources change, then execs it.
-# Pass --rebuild to force a rebuild.
+# Pass --rebuild to force a rebuild, or --print-bin to print the binary's path (nothing is built or run).
 set -euo pipefail
 
 scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 src_dir="$scripts_dir/preview"
-cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/slack-autopilot"
+# One binary per copy of the skill (installed, a clone, a worktree), keyed by a hash of this scripts directory: with
+# one shared binary, a copy whose sources are older than it would run another copy's build. FNV-1a in plain bash,
+# so no external tool is needed.
+key=2166136261
+for ((i = 0; i < ${#scripts_dir}; i++)); do
+  printf -v c '%d' "'${scripts_dir:i:1}"
+  key=$((((key ^ c) * 16777619) & 0xffffffff))
+done
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/slack-autopilot/$(printf '%08x' "$key")"
 bin="$cache_dir/autopilot"
 
 force_build=0
 args=()
 for arg in "$@"; do
-  if [[ "$arg" == "--rebuild" ]]; then
-    force_build=1
-  else
-    args+=("$arg")
-  fi
+  case "$arg" in
+    --rebuild) force_build=1 ;;
+    --print-bin)
+      printf '%s\n' "$bin"
+      exit 0
+      ;;
+    *) args+=("$arg") ;;
+  esac
 done
 
 needs_build() {

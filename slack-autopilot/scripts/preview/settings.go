@@ -12,13 +12,17 @@ import (
 // autosendDelayPresets are the auto-send delays (seconds) cycled on the Settings page; all at least minAutosendDelay.
 var autosendDelayPresets = []int{10, 30, 60, 120, 300, 600}
 
-// settingsPage is the full-screen page opened with ",": every switch and auto-send rule in one list.
+// settingsPage is the full-screen page opened with ",": every switch, auto-send rule and wake word in one list.
 type settingsPage struct {
 	open        bool
 	cursor      int
-	confirming  bool // waiting for y before removing confirmRule
+	confirming  bool // waiting for y before removing confirmRule, or confirmWake when it is set
 	confirmRule AutosendRule
-	pending     []Draft // pending drafts, for each rule's countdown count
+	confirmWake string
+	adding      bool // the new wake word input is open, typing input
+	input       string
+	pending     []Draft  // pending drafts, for each rule's countdown count
+	wake        []string // the wake words
 }
 
 type settingKind int
@@ -32,11 +36,14 @@ const (
 	settingAutosend
 	settingDelay
 	settingRule
+	settingWake
+	settingWakeAdd
 )
 
 type settingRow struct {
 	kind settingKind
 	rule AutosendRule
+	word string
 }
 
 func (m model) settingRows() []settingRow {
@@ -48,7 +55,10 @@ func (m model) settingRows() []settingRow {
 	for _, r := range m.autosend.rules {
 		rows = append(rows, settingRow{kind: settingRule, rule: r})
 	}
-	return rows
+	for _, w := range m.settings.wake {
+		rows = append(rows, settingRow{kind: settingWake, word: w})
+	}
+	return append(rows, settingRow{kind: settingWakeAdd})
 }
 
 func (m *model) openSettings() {
@@ -57,7 +67,7 @@ func (m *model) openSettings() {
 	m.reloadDrafts(false)
 }
 
-// syncSettingsPage re-reads what only the page shows (theme, grouping, pending drafts); reloadDrafts already
+// syncSettingsPage re-reads what only the page shows (theme, grouping, pending drafts, wake words); reloadDrafts already
 // re-reads language, reminders and auto-send. A no-op while the page is closed.
 func (m *model) syncSettingsPage() {
 	if !m.settings.open {
@@ -77,7 +87,11 @@ func (m *model) syncSettingsPage() {
 	if perr == nil {
 		m.settings.pending = pending
 	}
-	for _, e := range []error{err, gerr, perr} {
+	wake, werr := m.store.WakeWords()
+	if werr == nil {
+		m.settings.wake = wake
+	}
+	for _, e := range []error{err, gerr, perr, werr} {
 		if e != nil {
 			m.status = "✕ " + T("status.loadSettingsFailed", e)
 		}
@@ -87,6 +101,9 @@ func (m *model) syncSettingsPage() {
 
 func (m model) handleSettingsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+	if m.settings.adding {
+		return m.handleWakeInputKey(msg)
+	}
 	if m.settings.confirming {
 		return m.handleRemoveRuleKey(key)
 	}
@@ -103,9 +120,20 @@ func (m model) handleSettingsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "k", "up":
 		m.settings.cursor = (m.settings.cursor - 1 + len(rows)) % len(rows)
 	case "enter", "d", "x":
-		if row.kind == settingRule {
+		switch row.kind {
+		case settingRule:
 			m.settings.confirming = true
 			m.settings.confirmRule = row.rule
+			return m, nil
+		case settingWake:
+			m.settings.confirming = true
+			m.settings.confirmWake = row.word
+			return m, nil
+		case settingWakeAdd:
+			if key == "enter" {
+				m.settings.adding, m.settings.input = true, ""
+				m.status = ""
+			}
 			return m, nil
 		}
 		if key == "enter" {
@@ -119,11 +147,16 @@ func (m model) handleSettingsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// handleRemoveRuleKey answers "Remove auto-send rule for X? y/n": only y removes, any other key keeps the rule.
+// handleRemoveRuleKey answers "Remove auto-send rule for X? y/n" (or the wake word one): only y removes, any other
+// key keeps it.
 func (m model) handleRemoveRuleKey(key string) (tea.Model, tea.Cmd) {
-	r := m.settings.confirmRule
+	r, word := m.settings.confirmRule, m.settings.confirmWake
 	m.settings.confirming = false
 	m.settings.confirmRule = AutosendRule{}
+	m.settings.confirmWake = ""
+	if word != "" {
+		return m.removeWakeWord(key, word)
+	}
 	switch key {
 	case "ctrl+c":
 		return m, tea.Quit
@@ -142,6 +175,70 @@ func (m model) handleRemoveRuleKey(key string) (tea.Model, tea.Cmd) {
 		m.status = T("settings.ruleKept", r.describeLocal())
 	}
 	return m, nil
+}
+
+// handleWakeInputKey edits the new wake word on the status line: Enter saves it, Esc cancels.
+func (m model) handleWakeInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyCtrlC:
+		return m, tea.Quit
+	case tea.KeyEsc:
+		m.settings.adding = false
+		m.status = T("status.cancelled")
+		return m, nil
+	case tea.KeyEnter:
+		m.settings.adding = false
+		word := strings.TrimSpace(m.settings.input)
+		err := m.store.AddWakeWord(word)
+		if err != nil {
+			m.status = "✕ " + T("status.saveWakeFailed", err)
+		} else {
+			m.status = "✓ " + T("status.wakeAdded", word)
+		}
+		m.reloadDrafts(false)
+		// The new word goes in above the add row; the cursor stays on it, so Enter adds another.
+		if err == nil {
+			m.settings.cursor = len(m.settingRows()) - 1
+		}
+		return m, nil
+	}
+	if text, ok := editLine(m.settings.input, msg); ok {
+		m.settings.input = lineBreaks.Replace(text)
+	}
+	return m, nil
+}
+
+// removeWakeWord answers "Remove wake word X? y/n".
+func (m model) removeWakeWord(key, word string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "ctrl+c":
+		return m, tea.Quit
+	case "y", "Y":
+		if err := m.store.RemoveWakeWord(word); err != nil {
+			m.status = "✕ " + T("status.saveWakeFailed", err)
+		} else {
+			m.status = "✓ " + T("status.wakeRemoved", word)
+		}
+		m.reloadDrafts(false)
+	default:
+		m.status = T("settings.wakeKept", word)
+	}
+	return m, nil
+}
+
+func wakeRow(kind settingKind) bool { return kind == settingWake || kind == settingWakeAdd }
+
+// wakeHintLines explain the wake word section under its heading, dimmed and wrapped like the listener's cause.
+func (m model) wakeHintLines() []string {
+	hint := T("settings.wakeNone")
+	if len(m.settings.wake) > 0 {
+		hint = T("settings.wakeHint", m.settings.wake[0])
+	}
+	var out []string
+	for _, l := range strings.Split(ansi.Wrap(hint, innerWidth(m.width)-2, ""), "\n") {
+		out = append(out, padLeftLine("  "+styleRowMeta.Render(l), m.width))
+	}
+	return out
 }
 
 // changeSetting applies one step to a setting row: toggles flip, the rest move step presets along.
@@ -312,6 +409,10 @@ func (m model) settingLabelValue(row settingRow) (label, value string) {
 		return T("settings.switch"), onOff(m.autosend.enabled)
 	case settingDelay:
 		return T("settings.delay"), formatInterval(m.autosend.delay)
+	case settingWake:
+		return row.word, ""
+	case settingWakeAdd:
+		return T("settings.wakeAdd"), ""
 	}
 	if n := m.countingDown(row.rule); n > 0 {
 		value = T("settings.countingDown", n)
@@ -327,15 +428,24 @@ func (m model) settingsLines() (lines []string, sel, top int) {
 		settingReminders: T("settings.reminders"),
 		settingAutosend:  T("settings.autosend"),
 	}
+	rows := m.settingRows()
 	// The read-only listener status comes first: it is what a user opening Settings to check the connection reads.
 	lines = m.listenInfoLines(time.Now())
 	top = len(lines) + 1
-	for i, row := range m.settingRows() {
-		if h, ok := headings[row.kind]; ok {
+	for i, row := range rows {
+		h, ok := headings[row.kind]
+		// The wake word section starts at its first row, a word or (with none) the add row.
+		if wakeRow(row.kind) && !wakeRow(rows[i-1].kind) {
+			h, ok = T("settings.wake"), true
+		}
+		if ok {
 			if len(lines) > 0 {
 				lines = append(lines, "")
 			}
 			lines = append(lines, padLeftLine(styleHeaderTitle.Render(h), m.width))
+			if wakeRow(row.kind) {
+				lines = append(lines, m.wakeHintLines()...)
+			}
 		}
 		label, value := m.settingLabelValue(row)
 		valueStyle := styleHeading
@@ -346,9 +456,9 @@ func (m model) settingsLines() (lines []string, sel, top int) {
 			sel = len(lines)
 		}
 		lines = append(lines, settingLine(label, value, valueStyle, i == m.settings.cursor, m.width))
-	}
-	if len(m.autosend.rules) == 0 {
-		lines = append(lines, padLeftLine("  "+styleRowMeta.Render(T("settings.noRules")), m.width))
+		if row.kind == settingDelay && len(m.autosend.rules) == 0 {
+			lines = append(lines, padLeftLine("  "+styleRowMeta.Render(T("settings.noRules")), m.width))
+		}
 	}
 	return lines, sel, top
 }
@@ -376,7 +486,21 @@ func (m model) settingsShortcuts() []shortcutItem {
 			{key: "n", desc: T("key.keep")},
 		}
 	}
-	if m.settingRows()[m.settings.cursor].kind == settingRule {
+	if m.settings.adding {
+		return []shortcutItem{
+			{key: "enter", desc: T("key.add")},
+			{key: "esc", desc: T("key.cancel")},
+		}
+	}
+	switch m.settingRows()[m.settings.cursor].kind {
+	case settingWakeAdd:
+		return []shortcutItem{
+			{key: "↑↓/jk", desc: T("key.move")},
+			{key: "enter", desc: T("key.add")},
+			{key: ", / esc", desc: T("key.back")},
+			{key: "q", desc: T("key.quit")},
+		}
+	case settingRule, settingWake:
 		return []shortcutItem{
 			{key: "↑↓/jk", desc: T("key.move")},
 			{key: "enter/d", desc: T("key.remove")},
@@ -415,7 +539,12 @@ func (m model) renderSettings(headerLines []string) string {
 		body = append(body, "")
 	}
 	status := m.status
-	if m.settings.confirming {
+	switch {
+	case m.settings.adding:
+		status = inputLine(T("settings.wakeInput"), m.settings.input, m.width)
+	case m.settings.confirming && m.settings.confirmWake != "":
+		status = T("settings.confirmRemoveWake", m.settings.confirmWake)
+	case m.settings.confirming:
 		status = T("settings.confirmRemove", m.settings.confirmRule.describeLocal())
 	}
 	out := append(headerLines, body...)
