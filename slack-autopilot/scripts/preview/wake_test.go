@@ -280,7 +280,7 @@ func TestDraftAddNoAutosend(t *testing.T) {
 		}
 		return d
 	}
-	held, normal := add("--no-autosend"), add()
+	held, normal := add("--no-autosend"), add("--keep-others")
 	if held.AutoSendAt != "" || !held.AutoSendCancelled || normal.AutoSendAt == "" {
 		t.Fatalf("--no-autosend starts no countdown, a plain add does: %+v / %+v", held, normal)
 	}

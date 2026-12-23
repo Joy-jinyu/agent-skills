@@ -515,20 +515,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case execFinishedMsg:
-		if msg.tempFile != "" {
-			defer os.Remove(msg.tempFile)
-		}
+		keep := false
 		switch msg.action {
 		case "edit":
 			if msg.err != nil {
 				m.status = "✕ " + T("status.editorFailed", msg.err)
 			} else {
-				m.applyEditedTempFile(msg)
+				keep = m.applyEditedTempFile(msg)
 			}
 		case "view":
 			if msg.err != nil {
 				m.status = "✕ " + T("status.viewerFailed", msg.err)
 			}
+		}
+		if msg.tempFile != "" && !keep {
+			_ = os.Remove(msg.tempFile)
 		}
 		m.reloadDrafts(false)
 		return m, nil
@@ -555,21 +556,23 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *model) applyEditedTempFile(msg execFinishedMsg) {
+// applyEditedTempFile saves the editor's result; keep reports that the edited file must stay on disk because an
+// edit of a superseded draft could not be saved as a new draft (the status line names the file).
+func (m *model) applyEditedTempFile(msg execFinishedMsg) (keep bool) {
 	raw, err := os.ReadFile(msg.tempFile)
 	if err != nil {
 		m.status = "✕ " + T("status.readEditedFailed", err)
-		return
+		return false
 	}
 	orig, err := m.store.GetDraft(msg.draftID)
 	if err != nil {
 		m.status = "✕ " + T("status.draftGone", msg.draftID)
-		return
+		return false
 	}
 	parsed := parseMarkdownDraft("", orig.Status, time.Now(), string(raw))
 	if parsed.Body == "" {
 		m.status = "✕ " + T("status.emptyDraftSection")
-		return
+		return false
 	}
 	if parsed.Meta.To == orig.Meta.To &&
 		parsed.Meta.Channel == orig.Meta.Channel &&
@@ -579,7 +582,7 @@ func (m *model) applyEditedTempFile(msg execFinishedMsg) {
 		parsed.Evidence == orig.Evidence &&
 		parsed.Body == orig.Body {
 		m.status = T("status.noChanges")
-		return
+		return false
 	}
 
 	orig.Meta.To = parsed.Meta.To
@@ -589,11 +592,34 @@ func (m *model) applyEditedTempFile(msg execFinishedMsg) {
 	orig.Context = parsed.Context
 	orig.Evidence = parsed.Evidence
 	orig.Body = parsed.Body
+	if orig.Status == "skipped" && orig.SupersededBy != "" {
+		return m.saveEditAsNewDraft(orig, msg.tempFile)
+	}
 	if err := m.store.UpdateDraft(orig); err != nil {
 		m.status = "✕ " + T("status.notSaved", err)
-		return
+		return false
 	}
 	m.status = "✓ " + T("status.changesSaved")
+	return false
+}
+
+// saveEditAsNewDraft keeps an edit of a draft that a newer one superseded while the editor was open: the edited
+// text becomes its own pending draft for the same conversation, next to the newer one (nothing is superseded) and
+// with auto-send held, since the user was still working on it.
+func (m *model) saveEditAsNewDraft(edited Draft, tempFile string) (keep bool) {
+	d, err := m.store.AddDraft(Draft{
+		Topic: edited.Topic, Context: edited.Context, Evidence: edited.Evidence, Question: edited.Question,
+		Body: edited.Body, Meta: DraftMeta{To: edited.Meta.To, Channel: edited.Meta.Channel, ThreadTS: edited.Meta.ThreadTS,
+			Source: edited.Meta.Source, RecipientUser: edited.Meta.RecipientUser},
+		AutoSendCancelled: true,
+	})
+	if err != nil {
+		m.status = "✕ " + T("status.editKept", T("status.notSaved", err), tempFile)
+		return true
+	}
+	_ = m.store.SetCurrentID(d.ID)
+	m.status = "✓ " + T("status.editSavedAsNew")
+	return false
 }
 
 func (m model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {

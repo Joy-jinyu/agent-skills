@@ -326,6 +326,11 @@ func listenClock(at string, now time.Time, withSec bool) string {
 	if err != nil {
 		return at
 	}
+	return clockText(t, now, withSec)
+}
+
+// clockText is t as local wall-clock time (with seconds when withSec), prefixed with the date when it is not today.
+func clockText(t, now time.Time, withSec bool) string {
 	t, now = t.Local(), now.Local()
 	layout := "15:04"
 	if withSec {

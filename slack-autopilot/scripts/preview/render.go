@@ -231,7 +231,7 @@ func shortTime(d Draft) string {
 // formatDraftView is the body viewport: the message being answered quoted above the reply. Older drafts without
 // it quote the context instead; with neither, the reply stands alone. A task handed to the agent comes first.
 func formatDraftView(d Draft, totalWidth int) string {
-	task := taskBodyLines(d, totalWidth)
+	task := append(supersededBodyLines(d, totalWidth), taskBodyLines(d, totalWidth)...)
 	reply := formatDraftBody(d.Body, totalWidth)
 	label, quoted := T("body.question"), d.Question
 	if strings.TrimSpace(quoted) == "" {
@@ -247,6 +247,27 @@ func formatDraftView(d Draft, totalWidth int) string {
 		padLeftLine(styleBodyMetaLabel.Render(T("body.reply")), totalWidth),
 		reply,
 	), "\n")
+}
+
+// supersededBadge is the muted note on a skipped row that a newer draft for the same conversation replaced.
+func supersededBadge(d Draft) string {
+	if d.Status != "skipped" || d.SupersededBy == "" {
+		return ""
+	}
+	return T("badge.superseded")
+}
+
+// supersededBodyLines open the body of a superseded draft with when the draft that replaced it was written ("18:55",
+// or "12-22 18:55" on another day); its id when that draft is gone.
+func supersededBodyLines(d Draft, totalWidth int) []string {
+	if supersededBadge(d) == "" {
+		return nil
+	}
+	when := d.SupersededBy
+	if t, err := time.ParseInLocation("2006-01-02 15:04", d.supersededAt, time.Local); err == nil {
+		when = clockText(t, time.Now(), false)
+	}
+	return []string{padLeftLine(styleRowMeta.Render(T("body.superseded", when)), totalWidth), ""}
 }
 
 // formatQuotedText shows text verbatim and muted behind a thin bar, wrapped to the width.

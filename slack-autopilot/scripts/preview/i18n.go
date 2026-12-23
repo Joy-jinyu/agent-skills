@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 )
@@ -190,14 +191,100 @@ func runLangCLI(root string, args []string) int {
 // nagKinds are the review-nag.sh notifications; the auto-send ones are named after the `autosend due` statuses, the
 // task ones after the task outcomes.
 var nagKinds = []string{"title", autoSendSent, autoSendFail, autoSendUnrecorded, autoSendUncertain, autoSendStale, "stuck", "new", "waiting",
-	taskKindPrefix + taskDone, taskKindPrefix + taskFailed}
+	taskKindPrefix + taskDone, taskKindPrefix + taskFailed, "new" + batchSuffix, "waiting" + batchSuffix}
 
 // taskKindPrefix marks the notifications about a task outcome; their id is the draft's.
 const taskKindPrefix = "task-"
 
-// runNotifyMessage prints one review-nag.sh notification in the saved language. Its arguments are positional and
-// never parsed as flags, so a recipient name starting with "-" is safe. A store that cannot be read still gets text.
+// batchSuffix marks a notification about several drafts at once (new-batch, waiting-batch): it takes one or more
+// draft ids and no name. With one id it is the single-draft notification ("new", "waiting"), its card in the
+// summary's group.
+const batchSuffix = "-batch"
+
+// summaryNames is how many recipients a batch notification names before "and others".
+const summaryNames = 3
+
+// draftGroup is the notification group of a single draft's card; a newer card for the same draft replaces it.
+func draftGroup(id string) string { return "draft-" + id }
+
+// batchGroup is the stable notification group of a batch kind, so each summary replaces the previous one.
+func batchGroup(kind string) string { return "drafts-" + strings.TrimSuffix(kind, batchSuffix) }
+
+// batchDrafts reads the drafts a batch notification is about, in the saved language; a draft that cannot be read
+// still counts, without a name.
+func batchDrafts(root string, ids []string) []Draft {
+	out := make([]Draft, len(ids))
+	store, err := openStore(root)
+	if err != nil {
+		return out
+	}
+	defer store.Close()
+	_ = applyStoredLanguage(store)
+	for i, id := range ids {
+		if d, err := store.GetDraft(id); err == nil {
+			out[i] = d
+		}
+	}
+	return out
+}
+
+// recipientList names the drafts' recipients once each, in order: "Alice, Bob, Carol and others", clipped to fit
+// a banner.
+func recipientList(drafts []Draft) string {
+	var names []string
+	more := false
+	for _, d := range drafts {
+		name := strings.TrimSpace(d.Meta.To)
+		if name == "" || slices.Contains(names, name) {
+			continue
+		}
+		if len(names) == summaryNames {
+			more = true
+			break
+		}
+		names = append(names, name)
+	}
+	list := strings.Join(names, T("list.sep"))
+	if more {
+		list = T("card.namesMore", list)
+	}
+	return clipRunes(list, cardPreviewRunes)
+}
+
+// runNotifyBatch prints a batch notification: the message text (asCard false) or its card as JSON.
+func runNotifyBatch(root, kind string, ids []string, asCard bool) int {
+	base := strings.TrimSuffix(kind, batchSuffix)
+	if len(ids) == 1 {
+		if asCard {
+			// The single draft's own card, in the summary's group so it replaces an older summary banner.
+			c := loadNotifyCard(root, base, ids[0], "")
+			c.Group = batchGroup(kind)
+			out, _ := json.Marshal(c)
+			fmt.Println(string(out))
+			return 0
+		}
+		d := batchDrafts(root, ids)[0]
+		fmt.Println(T("nag."+base, ids[0], d.Meta.To))
+		return 0
+	}
+	drafts := batchDrafts(root, ids)
+	names := recipientList(drafts)
+	if !asCard {
+		fmt.Println(joinMeta(T("nag."+kind, len(ids)), names))
+		return 0
+	}
+	out, _ := json.Marshal(notifyCard{Title: T("card."+kind, len(ids)), Body: names, Group: batchGroup(kind)})
+	fmt.Println(string(out))
+	return 0
+}
+
+// runNotifyMessage prints one review-nag.sh notification in the saved language: <kind> [<id> [<to>]], or a batch
+// kind with one or more ids. Its arguments are positional and never parsed as flags, so a recipient name starting
+// with "-" is safe. A store that cannot be read still gets text.
 func runNotifyMessage(root string, args []string) int {
+	if len(args) >= 2 && strings.HasSuffix(args[0], batchSuffix) && isNagKind(args[0]) {
+		return runNotifyBatch(root, args[0], args[1:], false)
+	}
 	if len(args) == 0 || !isNagKind(args[0]) || (args[0] != "title" && len(args) < 2) || len(args) > 3 {
 		fmt.Fprintf(os.Stderr, "usage: autopilot notify message <kind> [<id> [<to>]] (kinds: %s)\n", strings.Join(nagKinds, ", "))
 		return 2
@@ -223,6 +310,8 @@ type notifyCard struct {
 	Title    string `json:"title"`
 	Subtitle string `json:"subtitle"`
 	Body     string `json:"body"`
+	// Group is the notification's thread and identifier: a newer notification in the same group replaces it.
+	Group string `json:"group"`
 }
 
 // cardPreviewRunes caps the reply line in a card body; banners show about two lines.
@@ -235,9 +324,13 @@ const (
 	cardAnswerRunes   = 60
 )
 
-// runNotifyCard prints one notification as JSON: autopilot notify card <kind> <id> [<to>]. A draft that cannot be
+// runNotifyCard prints one notification as JSON: autopilot notify card <kind> <id> [<to>], or a batch kind with one
+// or more ids. A draft that cannot be
 // read still gets a card from the id and name, so an alert about a failed send is never lost.
 func runNotifyCard(root string, args []string) int {
+	if len(args) >= 2 && strings.HasSuffix(args[0], batchSuffix) && isNagKind(args[0]) {
+		return runNotifyBatch(root, args[0], args[1:], true)
+	}
 	if len(args) < 2 || len(args) > 3 || !isNagKind(args[0]) || args[0] == "title" {
 		fmt.Fprintf(os.Stderr, "usage: autopilot notify card <kind> <id> [<to>] (kinds: %s)\n", strings.Join(nagKinds[1:], ", "))
 		return 2
@@ -246,6 +339,13 @@ func runNotifyCard(root string, args []string) int {
 	if len(args) == 3 {
 		to = args[2]
 	}
+	out, _ := json.Marshal(loadNotifyCard(root, kind, id, to))
+	fmt.Println(string(out))
+	return 0
+}
+
+// loadNotifyCard reads the draft (and, for a task kind, the outcome being announced) and builds its card.
+func loadNotifyCard(root, kind, id, to string) notifyCard {
 	var d Draft
 	found := false
 	if store, err := openStore(root); err == nil {
@@ -261,16 +361,14 @@ func runNotifyCard(root string, args []string) int {
 		}
 		store.Close()
 	}
-	out, _ := json.Marshal(buildNotifyCard(kind, id, to, d, found))
-	fmt.Println(string(out))
-	return 0
+	return buildNotifyCard(kind, id, to, d, found)
 }
 
 func buildNotifyCard(kind, id, to string, d Draft, found bool) notifyCard {
 	if to == "" && found {
 		to = d.Meta.To
 	}
-	c := notifyCard{Subtitle: T("card." + kind)}
+	c := notifyCard{Subtitle: T("card." + kind), Group: draftGroup(id)}
 	if !found {
 		c.Title = fallback(to, id)
 		c.Body = id

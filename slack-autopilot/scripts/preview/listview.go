@@ -167,8 +167,11 @@ func renderListRow(it viewItem, selected bool, kind boxKind, twoLines bool, widt
 	if badge != "" {
 		badge = "  " + badge
 	}
-	// The task mark is muted on a plain row; on the selected bar it keeps the bar's style.
+	// The task mark (or the superseded note) is muted on a plain row; on the selected bar it keeps the bar's style.
 	task, mutedTask := taskBadge(d), ""
+	if task == "" {
+		task = supersededBadge(d)
+	}
 	if task != "" {
 		task = "  " + task
 		mutedTask = styleRowMeta.Render(task)

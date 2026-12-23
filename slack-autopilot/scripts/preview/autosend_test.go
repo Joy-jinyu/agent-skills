@@ -438,7 +438,7 @@ func TestDraftAddCLIReportsCountdown(t *testing.T) {
 		t.Fatalf("unexpected draft add output %q (exit %d)", out, code)
 	}
 	out, _ = captureStdout(t, func() int {
-		return runDraftCLI(store.root, []string{"add", "--to", "Bob", "--to-user", bobID, "--channel", dmID, "--topic", "ui", "--body", "hi"})
+		return runDraftCLI(store.root, []string{"add", "--keep-others", "--to", "Bob", "--to-user", bobID, "--channel", dmID, "--topic", "ui", "--body", "hi"})
 	})
 	if !strings.HasPrefix(out, "📝 Queued for review · Bob · ui · id=") {
 		t.Fatalf("unmatched draft should be queued for review, got %q", out)

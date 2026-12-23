@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# Sends a notification as soon as a draft appears in the pending queue
-# (or changes), then repeats at the reminder interval while it stays pending. The switch and the interval live in the
-# database (`autopilot.sh notify`, or N / i in the console) and are re-read every loop.
+# Sends a notification when drafts appear in the pending queue (or change), then reminds at the reminder interval
+# while they stay pending. Drafts that arrive within NEW_DRAFT_WINDOW seconds of the first unannounced one are announced
+# together: one draft gets its own card, several get one "N new drafts" notification naming the recipients. Each
+# reminder round is a single "N drafts waiting for review" notification for every announced draft still pending (one
+# draft gets its own card); a summary replaces the previous one of its kind. Drafts that left Pending meanwhile (sent,
+# skipped, or superseded by a newer draft for the same conversation) are not announced. The switch and the interval
+# live in the database (`autopilot.sh notify`, or N / i in the console) and are re-read every loop.
 # On macOS with swiftc it is a native notification under the skill's own name and icon (scripts/notifier.sh), split into
 # who and where, what happened, and the draft; a click brings the draft console forward. Otherwise it is a terminal
 # notification (OSC 9, shown by iTerm2 and similar) written straight to a tmux client's tty: the client of
@@ -12,9 +16,27 @@
 # forgot reads as stale and reminders resume) gets no review reminder either; when the task is done or failed it
 # notifies once (`autopilot.sh task notify-due` records what was notified), whatever the reminder switch says.
 # Notification text comes from `autopilot.sh notify message` in the console language (`autopilot.sh lang`).
+# Auto-send results, stuck sends and task outcomes are always notified one by one.
+# Test and tuning knobs (positive whole seconds; unset means the default, a bad value is logged and ignored):
+# SLACK_AUTOPILOT_NAG_POLL_S (loop interval, 5), SLACK_AUTOPILOT_NAG_NEW_WINDOW_S (NEW_DRAFT_WINDOW, 10),
+# SLACK_AUTOPILOT_NAG_EVERY_S (replaces the stored reminder interval).
 set -u
 scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 declare -A last_sent
+# knob_s prints the knob named $1 when it is a positive whole number, else the default $2 (logging a bad value).
+knob_s() {
+  local v="${!1:-}"
+  if [ -n "$v" ] && ! [[ "$v" =~ ^[1-9][0-9]*$ ]]; then
+    echo "$(date +%T) ignoring $1=$v (not a positive whole number of seconds); using ${2:-the stored value}" >&2
+    v=""
+  fi
+  printf '%s' "${v:-$2}"
+}
+poll_every="$(knob_s SLACK_AUTOPILOT_NAG_POLL_S 5)"
+NEW_DRAFT_WINDOW="$(knob_s SLACK_AUTOPILOT_NAG_NEW_WINDOW_S 10)"
+every_override="$(knob_s SLACK_AUTOPILOT_NAG_EVERY_S "")"
+# When the first draft not announced yet was seen; 0 while there is none.
+new_since=0
 
 # Exactly one review-nag runs per data directory. A new copy records itself in the pid file first (and gives up if it
 # cannot), then stops the copy the file named before. Every loop exits once the file names another copy, which also
@@ -44,14 +66,18 @@ nag_text() {
   bash "$scripts_dir/autopilot.sh" notify message "$@"
 }
 
-# notify_kind looks up the text for a kind and sends it. If the lookup fails (an older binary, a failed rebuild),
-# it still sends a plain English line, so failed / uncertain auto-send alerts are never lost.
+# notify_kind looks up the text for a kind and sends it: notify_kind <kind> <id> [<to>], or a batch kind (new-batch,
+# waiting-batch) with one or more ids. If the lookup fails (an older binary, a failed rebuild), it still sends a plain
+# English line, so failed / uncertain auto-send alerts are never lost.
 notify_kind() {
   native_notify "$@" && return 0
   local msg
   if ! msg="$(nag_text "$@")" || [ -z "$msg" ]; then
     echo "$(date +%T) no notification text for: $*; sending a plain one"
-    msg="Slack draft console: ${1:-} · ${2:-} (${3:-})"
+    case "${1:-}" in
+      *-batch) msg="Slack draft console: ${1%-batch} · $(($# - 1)) drafts" ;;
+      *) msg="Slack draft console: ${1:-} · ${2:-} (${3:-})" ;;
+    esac
   fi
   notify "$msg"
 }
@@ -81,11 +107,13 @@ terminal_open_cmd() {
 # own icon; a click brings the draft console forward. It fails when the app is unavailable, so the caller falls back.
 native_notify() {
   [ "$(uname -s)" = Darwin ] && command -v swiftc >/dev/null 2>&1 || return 1
-  local card title subtitle body target tmux_bin click=""
+  local card title subtitle body group target tmux_bin click=""
   card="$(bash "$scripts_dir/autopilot.sh" notify card "$@" 2>/dev/null)" && [ -n "$card" ] || return 1
   title="$(printf '%s' "$card" | jq -r '.title' 2>/dev/null)" || return 1
   subtitle="$(printf '%s' "$card" | jq -r '.subtitle' 2>/dev/null)" || return 1
   body="$(printf '%s' "$card" | jq -r '.body' 2>/dev/null)" || return 1
+  # A newer card in the same group replaces the banner: one draft's cards, or one kind of summary.
+  group="$(printf '%s' "$card" | jq -r '.group // empty' 2>/dev/null)" && [ -n "$group" ] || group="draft-${2:-}"
   target="$(console_target)"
   tmux_bin="$(command -v tmux 2>/dev/null)"
   # A click relaunches the app from Notification Center with launchd's PATH, which has no Homebrew: use tmux's
@@ -98,8 +126,8 @@ native_notify() {
       "$click" "$tmux_bin" "$target" "$tmux_bin" "$target" "$tmux_bin" "$target"
   fi
   printf -v click '%s; %s; echo "  open=$?"' "$click" "$(terminal_open_cmd)"
-  bash "$scripts_dir/notifier.sh" send "$title" "$subtitle" "$body" "draft-${2:-}" "$click" || return 1
-  echo "$(date +%T) notified via the notifier app: $1 ${2:-}"
+  bash "$scripts_dir/notifier.sh" send "$title" "$subtitle" "$body" "$group" "$click" || return 1
+  echo "$(date +%T) notified via the notifier app: $*"
 }
 
 notify() {
@@ -161,13 +189,16 @@ while true; do
     e="$(printf '%s' "$cfg" | jq -r '.enabled | if type == "boolean" then . else error("enabled missing") end')" &&
     n="$(printf '%s' "$cfg" | jq -r '.interval_seconds | if type == "number" then . else error("interval missing") end')"; then
     enabled="$e"
-    NAG_EVERY="$n"
+    NAG_EVERY="${every_override:-$n}"
   else
     echo "$(date +%T) could not read reminder settings, keeping the last ones (enabled=${enabled:-unknown})"
   fi
   # Stuck-sending alerts fire even with reminders off (auto-send may have posted); only review reminders honor the switch.
   stuck_every="${NAG_EVERY:-180}"
   json="$(bash "$scripts_dir/autopilot.sh" draft list --status pending --json 2>/dev/null || echo '[]')"
+  # Drafts not announced yet (fresh) and announced ones still waiting, as ids and last_sent keys.
+  fresh_ids=() fresh_keys=() waiting_ids=() waiting_keys=()
+  reminder_due=0
   while IFS=$'\t' read -r status stuck task id updated_at to; do
     [ -z "$id" ] && continue
     if [[ "$status" == "sending" ]]; then
@@ -186,14 +217,29 @@ while true; do
     [[ "$task" == "busy" ]] && continue
     key="${id}:${updated_at}"
     prev="${last_sent[$key]:-0}"
-    if (( prev == 0 || now - prev >= NAG_EVERY )); then
-      if (( prev == 0 )); then
-        notify_kind new "$id" "$to"
-      else
-        notify_kind waiting "$id" "$to"
-      fi
-      last_sent[$key]=$now
+    if (( prev == 0 )); then
+      fresh_ids+=("$id") fresh_keys+=("$key")
+    else
+      waiting_ids+=("$id") waiting_keys+=("$key")
+      (( now - prev >= NAG_EVERY )) && reminder_due=1
     fi
   done < <(printf '%s' "$json" | jq -r '.[] | [.status, (.sending_stuck // false | tostring), (if (.task.status == "queued" or .task.status == "running") and (.task.stale | not) then "busy" else "none" end), .id, .updated_at, .meta.to] | @tsv' 2>/dev/null)
-  sleep 5
+  # New drafts wait out the window from the first one, so a burst becomes one notification; the ones that left Pending
+  # meanwhile are no longer listed.
+  if (( ${#fresh_ids[@]} == 0 )); then
+    new_since=0
+  else
+    (( new_since == 0 )) && new_since=$now
+    if (( now - new_since >= NEW_DRAFT_WINDOW )); then
+      notify_kind new-batch "${fresh_ids[@]}"
+      for key in "${fresh_keys[@]}"; do last_sent[$key]=$now; done
+      new_since=0
+    fi
+  fi
+  # One reminder per round for every announced draft still waiting; they then share the next round.
+  if (( reminder_due )); then
+    notify_kind waiting-batch "${waiting_ids[@]}"
+    for key in "${waiting_keys[@]}"; do last_sent[$key]=$now; done
+  fi
+  sleep "$poll_every"
 done

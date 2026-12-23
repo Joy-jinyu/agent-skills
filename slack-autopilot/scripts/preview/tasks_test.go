@@ -233,8 +233,8 @@ func TestNotifyCardForTaskOutcomes(t *testing.T) {
 	mustTaskCLI(t, store, "add", d.ID, "--note", "再试一次")
 
 	for kind, want := range map[string]notifyCard{
-		"task-done":   {Title: "Carol · 私聊", Subtitle: "任务完成", Body: "改成蓝色\n按钮已改成蓝色，分支 fix/button"},
-		"task-failed": {Title: "Carol · 私聊", Subtitle: "任务失败", Body: "button-color\n找不到按钮"},
+		"task-done":   {Title: "Carol · 私聊", Subtitle: "任务完成", Body: "改成蓝色\n按钮已改成蓝色，分支 fix/button", Group: "draft-" + d.ID},
+		"task-failed": {Title: "Carol · 私聊", Subtitle: "任务失败", Body: "button-color\n找不到按钮", Group: "draft-" + d.ID},
 	} {
 		out, code := captureStdout(t, func() int { return runNotifyCLI(store.root, []string{"card", kind, d.ID, "Carol"}) })
 		var c notifyCard

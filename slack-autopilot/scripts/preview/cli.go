@@ -74,7 +74,8 @@ func printRootUsage() {
 
 Commands:
   preview               Open the draft review TUI (default)
-  draft add             Add a pending draft to SQLite (--no-autosend: never auto-send it)
+  draft add             Add a pending draft to SQLite (--no-autosend: never auto-send it); it supersedes the other
+                        pending drafts of its conversation (same thread, or a 1:1 DM's top level), unless --keep-others
   draft list            List drafts (--status pending|sent|skipped|all)
   draft show [id]       Show a draft (defaults to the current draft)
   draft current [id]    Get or set the current draft ID
@@ -191,6 +192,7 @@ func cmdDraftAdd(root string, args []string) int {
 	file := fs.String("file", "", "read markdown draft from file (or '-' for stdin)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	noAutosend := fs.Bool("no-autosend", false, "never auto-send this draft, whatever the rules (it waits for the user's send)")
+	keepOthers := fs.Bool("keep-others", false, "keep the other pending drafts of this conversation (by default this draft supersedes them)")
 	if _, err := parseFlagsAnyOrder(fs, args); err != nil {
 		return 2
 	}
@@ -280,18 +282,38 @@ func cmdDraftAdd(root string, args []string) int {
 	}
 	// Saved with the insert, so no countdown ever starts, as after `autosend cancel`.
 	draft.AutoSendCancelled = *noAutosend
-	created, err := store.AddDraft(draft)
+	var created Draft
+	res := supersedeResult{Superseded: []string{}, KeptForTask: []string{}}
+	if *keepOthers {
+		created, err = store.AddDraft(draft)
+	} else {
+		created, res, err = store.AddDraftSuperseding(draft)
+		if res.Superseded == nil {
+			res = supersedeResult{Superseded: []string{}, KeptForTask: []string{}}
+		}
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to save draft: %v\n", err)
 		return 1
 	}
 
 	if *asJSON {
-		_ = json.NewEncoder(os.Stdout).Encode(created)
-	} else if left, ok := secondsUntil(created.AutoSendAt, time.Now()); ok {
+		_ = json.NewEncoder(os.Stdout).Encode(struct {
+			Draft
+			supersedeResult
+		}{created, res})
+		return 0
+	}
+	if left, ok := secondsUntil(created.AutoSendAt, time.Now()); ok {
 		fmt.Println("⏱ " + T("cli.add.auto", secs(left), created.Meta.To, created.Topic, created.ID))
 	} else {
 		fmt.Println("📝 " + T("cli.add.queued", created.Meta.To, created.Topic, created.ID))
+	}
+	if len(res.Superseded) > 0 {
+		fmt.Println("↪ " + T("cli.add.superseded", strings.Join(res.Superseded, ", ")))
+	}
+	if len(res.KeptForTask) > 0 {
+		fmt.Println("⏳ " + T("cli.add.keptTask", strings.Join(res.KeptForTask, ", ")))
 	}
 	return 0
 }

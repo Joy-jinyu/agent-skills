@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -73,6 +74,10 @@ type Draft struct {
 	channelName string
 	// Task is the draft's latest task (see tasks.go); nil when it never had one.
 	Task *DraftTask `json:"task,omitempty"`
+	// SupersededBy is the id of the newer draft for the same conversation that moved this one to skipped.
+	SupersededBy string `json:"superseded_by,omitempty"`
+	// supersededAt is that newer draft's created time ("2006-01-02 15:04", local); empty when it is gone. Not in JSON.
+	supersededAt string
 }
 
 type boxCounts struct {
@@ -367,11 +372,90 @@ func (d Draft) RenderMarkdown() string {
 }
 
 func (s *Store) AddDraft(input Draft) (Draft, error) {
+	d, _, err := s.addDraft(input, false)
+	return d, err
+}
+
+// supersedeResult is what AddDraftSuperseding did to the conversation's other pending drafts.
+type supersedeResult struct {
+	// Superseded moved to skipped with superseded_by set.
+	Superseded []string `json:"superseded"`
+	// KeptForTask stayed pending because the agent is working on their task (queued or running, not stale).
+	KeptForTask []string `json:"kept_for_task"`
+}
+
+// AddDraftSuperseding adds a pending draft and, in the same transaction, moves the other pending drafts of its
+// conversation to skipped with superseded_by set and their countdowns cancelled (see supersedesWithin for what one
+// conversation is). Drafts in sending and drafts whose task is with the agent are never touched. When a superseded
+// draft had its auto-send cancelled (--no-autosend, or the user held it), the new draft starts with it cancelled too.
+func (s *Store) AddDraftSuperseding(input Draft) (Draft, supersedeResult, error) {
+	return s.addDraft(input, true)
+}
+
+// supersedesWithin reports whether a draft replaces the older pending drafts of its conversation: within the same
+// thread anywhere, and at the top level only of a 1:1 DM (D…); the top level of a channel or group DM holds many
+// independent conversations.
+func supersedesWithin(m DraftMeta) bool {
+	return m.ThreadTS != "" || strings.HasPrefix(m.Channel, "D")
+}
+
+// supersedeConversation runs inside addDraft's transaction, before the new draft (input) is inserted. held reports
+// that a superseded draft had its auto-send cancelled.
+func supersedeConversation(tx dbtx, input Draft, now string) (res supersedeResult, held bool, err error) {
+	res = supersedeResult{Superseded: []string{}, KeptForTask: []string{}}
+	activeAfter := time.Now().Add(-taskQuietFor).Format(timestampLayout)
+	// The old auto_send_cancelled comes back because this statement leaves it alone; the next one sets it.
+	rows, err := tx.Query(`
+		UPDATE drafts SET status = 'skipped', superseded_by = ?, auto_send_at = '', updated_at = ?
+		WHERE status = 'pending' AND channel = ? AND thread_ts = ? AND id <> ?
+		  AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.draft_id = drafts.id
+		      AND t.id = (SELECT MAX(id) FROM tasks WHERE draft_id = drafts.id)
+		      AND t.status IN ('queued', 'running') AND t.updated_at > ?)
+		RETURNING id, auto_send_cancelled
+	`, input.ID, now, input.Meta.Channel, input.Meta.ThreadTS, input.ID, activeAfter)
+	if err != nil {
+		return res, false, err
+	}
+	for rows.Next() {
+		var id string
+		var cancelled bool
+		if err := rows.Scan(&id, &cancelled); err != nil {
+			rows.Close()
+			return res, false, err
+		}
+		res.Superseded = append(res.Superseded, id)
+		held = held || cancelled
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return res, false, err
+	}
+	if _, err := tx.Exec(`UPDATE drafts SET auto_send_cancelled = 1 WHERE status = 'skipped' AND superseded_by = ?`, input.ID); err != nil {
+		return res, false, err
+	}
+	// What is still pending in the conversation now is what the task exception kept.
+	rows, err = tx.Query(`SELECT id FROM drafts WHERE status = 'pending' AND channel = ? AND thread_ts = ? AND id <> ? ORDER BY seq`,
+		input.Meta.Channel, input.Meta.ThreadTS, input.ID)
+	if err != nil {
+		return res, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return res, false, err
+		}
+		res.KeptForTask = append(res.KeptForTask, id)
+	}
+	return res, held, rows.Err()
+}
+
+func (s *Store) addDraft(input Draft, supersede bool) (Draft, supersedeResult, error) {
 	if strings.TrimSpace(input.Meta.Channel) == "" {
-		return Draft{}, errors.New("missing channel")
+		return Draft{}, supersedeResult{}, errors.New("missing channel")
 	}
 	if strings.TrimSpace(input.Body) == "" {
-		return Draft{}, errors.New("missing draft body")
+		return Draft{}, supersedeResult{}, errors.New("missing draft body")
 	}
 
 	now := nowTimestamp()
@@ -387,7 +471,7 @@ func (s *Store) AddDraft(input Draft) (Draft, error) {
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return Draft{}, err
+		return Draft{}, supersedeResult{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -407,9 +491,19 @@ func (s *Store) AddDraft(input Draft) (Draft, error) {
 	}
 	input.Meta.ID = input.ID
 
+	var res supersedeResult
+	if supersede && input.Status == "pending" && supersedesWithin(input.Meta) {
+		var held bool
+		if res, held, err = supersedeConversation(tx, input, now); err != nil {
+			return Draft{}, supersedeResult{}, err
+		}
+		// Replacing a draft never weakens its review: a held countdown stays held.
+		input.AutoSendCancelled = input.AutoSendCancelled || held
+	}
+
 	cfg, err := loadAutosendConfig(tx)
 	if err != nil {
-		return Draft{}, err
+		return Draft{}, supersedeResult{}, err
 	}
 	input.AutoSendAt = cfg.nextAutoSendAt(input, time.Now())
 
@@ -428,26 +522,27 @@ func (s *Store) AddDraft(input Draft) (Draft, error) {
 		input.Meta.RecipientUser, input.AutoSendAt, input.AutoSendCancelled, input.Question,
 	)
 	if err != nil {
-		return Draft{}, err
+		return Draft{}, supersedeResult{}, err
 	}
 
 	if input.Status == "pending" {
 		var cur string
 		_ = tx.QueryRow(`SELECT value FROM app_state WHERE key = 'current_draft_id'`).Scan(&cur)
-		if cur == "" {
+		// The console was showing a draft this one replaced: show its replacement instead.
+		if cur == "" || slices.Contains(res.Superseded, cur) {
 			if _, err := tx.Exec(`
 				INSERT INTO app_state(key, value) VALUES('current_draft_id', ?)
 				ON CONFLICT(key) DO UPDATE SET value = excluded.value
 			`, input.ID); err != nil {
-				return Draft{}, err
+				return Draft{}, supersedeResult{}, err
 			}
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return Draft{}, err
+		return Draft{}, supersedeResult{}, err
 	}
-	return input, nil
+	return input, res, nil
 }
 
 func (s *Store) GetDraft(id string) (Draft, error) {
@@ -461,8 +556,9 @@ func (s *Store) GetDraft(id string) (Draft, error) {
 const draftColumns = `id, seq, topic, recipient, channel, thread_ts, source,
 	context, evidence, body, status, sent_ts, sent_at,
 	created_at, updated_at, legacy_file,
-	recipient_user, auto_send_at, auto_send_cancelled, claimed_at, claim_token, question,
-	COALESCE((SELECT name FROM channel_names WHERE channel_names.id = drafts.channel), ''),` + draftTaskColumns
+	recipient_user, auto_send_at, auto_send_cancelled, claimed_at, claim_token, question, superseded_by,
+	COALESCE((SELECT name FROM channel_names WHERE channel_names.id = drafts.channel), ''),
+	COALESCE((SELECT n.created_at FROM drafts n WHERE n.id = drafts.superseded_by AND drafts.superseded_by <> ''), ''),` + draftTaskColumns
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -475,8 +571,8 @@ func scanDraft(r rowScanner) (Draft, error) {
 		&d.ID, &d.Seq, &d.Topic, &d.Meta.To, &d.Meta.Channel, &d.Meta.ThreadTS, &d.Meta.Source,
 		&d.Context, &d.Evidence, &d.Body, &d.Status, &d.SentTS, &d.SentAt,
 		&d.Meta.Created, &d.UpdatedAt, &d.LegacyFile,
-		&d.Meta.RecipientUser, &d.AutoSendAt, &d.AutoSendCancelled, &d.ClaimedAt, &d.claimToken, &d.Question,
-		&d.channelName, &task.ID, &task.Status, &task.Summary, &task.Note, &task.UpdatedAt,
+		&d.Meta.RecipientUser, &d.AutoSendAt, &d.AutoSendCancelled, &d.ClaimedAt, &d.claimToken, &d.Question, &d.SupersededBy,
+		&d.channelName, &d.supersededAt, &task.ID, &task.Status, &task.Summary, &task.Note, &task.UpdatedAt,
 	)
 	if task.ID > 0 {
 		task.Stale = task.stale(time.Now())
