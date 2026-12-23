@@ -58,8 +58,12 @@ notify_kind() {
 
 # console_target is the tmux pane running the draft console (session:window.pane), empty when none is open.
 console_target() {
-  tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index} #{pane_current_command}' 2>/dev/null |
-    awk '$2 == "autopilot" { print $1; exit }'
+  # Match by the pane's start command too: while the console runs an editor (e) or a viewer (V), the pane's current
+  # command is that program, and a click would otherwise do nothing.
+  tmux list-panes -a -F $'#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_command}\t#{pane_start_command}' 2>/dev/null |
+    awk -F'\t' '$2 == "autopilot" { print $1; found = 1; exit }
+      !alt && $3 ~ /(^|["; ])bash [^ ;"]*\/scripts\/preview\.sh/ { alt = $1 }
+      END { if (!found && alt != "") print alt }'
 }
 
 # terminal_open_cmd brings the user's terminal forward: the app that started this session when it is known, else iTerm,
@@ -84,12 +88,16 @@ native_notify() {
   body="$(printf '%s' "$card" | jq -r '.body' 2>/dev/null)" || return 1
   target="$(console_target)"
   tmux_bin="$(command -v tmux 2>/dev/null)"
+  # A click relaunches the app from Notification Center with launchd's PATH, which has no Homebrew: use tmux's
+  # absolute path. The terminal that runs this script is brought forward, else iTerm, else Terminal; without a
+  # console the terminal still comes forward. Each click appends what it did to click.log in the data directory.
+  local log="$state_dir/click.log"
+  printf -v click '{ exec >>%q; } 2>/dev/null; exec 2>&1; printf "%%s %%s\\n" "$(date "+%%F %%T")" %q' "$log" "click $1 ${2:-} target=${target:-none}"
   if [ -n "$target" ] && [ -n "$tmux_bin" ]; then
-    # A click relaunches the app from Notification Center with launchd's PATH, which has no Homebrew: use tmux's
-    # absolute path. The terminal that runs this script is brought forward, else iTerm, else Terminal.
-    printf -v click '%q switch-client -t %q 2>/dev/null; %q select-window -t %q; %q select-pane -t %q; %s' \
-      "$tmux_bin" "$target" "$tmux_bin" "$target" "$tmux_bin" "$target" "$(terminal_open_cmd)"
+    printf -v click '%s; %q switch-client -t %q; a=$?; %q select-window -t %q; b=$?; %q select-pane -t %q; echo "  tmux switch=$a window=$b pane=$?"' \
+      "$click" "$tmux_bin" "$target" "$tmux_bin" "$target" "$tmux_bin" "$target"
   fi
+  printf -v click '%s; %s; echo "  open=$?"' "$click" "$(terminal_open_cmd)"
   bash "$scripts_dir/notifier.sh" send "$title" "$subtitle" "$body" "draft-${2:-}" "$click" || return 1
   echo "$(date +%T) notified via the notifier app: $1 ${2:-}"
 }
