@@ -55,10 +55,11 @@ func newNagRun(t *testing.T, failNotifier bool) *nagRun {
 	}
 	bin := t.TempDir()
 	for name, body := range map[string]string{
-		"uname":     "echo Darwin",
-		"swiftc":    "exit 0",
-		"tmux":      "exit 1",
-		"osascript": `printf 'osascript\x1f%s\x1f\x1f\x1f\x1e' "$7" >>"$STATE_DIR/notes"`,
+		"uname":  "echo Darwin",
+		"swiftc": "exit 0",
+		"tmux":   "exit 1",
+		// Octal escapes: /bin/sh is dash on Linux, whose printf has no \x escapes.
+		"osascript": `printf 'osascript\037%s\037\037\037\036' "$7" >>"$STATE_DIR/notes"`,
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
 			t.Fatal(err)
