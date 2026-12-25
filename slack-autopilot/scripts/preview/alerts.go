@@ -17,6 +17,9 @@ const (
 	clockLayout      = "15:04"
 )
 
+// alertDesigns are the window's layouts, drawn in scripts/notifier/designs.swift; the first is the default.
+var alertDesigns = []string{"call", "system", "bar", "slack", "solid", "cards"}
+
 type alertPerson struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -26,6 +29,7 @@ type alertPerson struct {
 type alertSettings struct {
 	Enabled   bool   `json:"enabled"`
 	Style     string `json:"style"`
+	Design    string `json:"design"` // the window's layout, one of alertDesigns
 	DM        bool   `json:"dm"`
 	Mention   bool   `json:"mention"`
 	Broadcast bool   `json:"broadcast"`
@@ -42,13 +46,16 @@ type alertSettings struct {
 }
 
 func defaultAlertSettings() alertSettings {
-	return alertSettings{Style: alertStyleWindow, DM: true, Mention: true, People: []alertPerson{},
+	return alertSettings{Style: alertStyleWindow, Design: alertDesigns[0], DM: true, Mention: true, People: []alertPerson{},
 		Days: []int{1, 2, 3, 4, 5}, From: "09:00", To: "20:00", ListenerDown: true}
 }
 
 func (a alertSettings) validate() error {
 	if a.Style != alertStyleWindow && a.Style != alertStyleBanner {
 		return fmt.Errorf("unknown alert style %q", a.Style)
+	}
+	if !slices.Contains(alertDesigns, a.Design) {
+		return fmt.Errorf("unknown alert design %q", a.Design)
 	}
 	for _, p := range a.People {
 		if !reUserID.MatchString(p.ID) {

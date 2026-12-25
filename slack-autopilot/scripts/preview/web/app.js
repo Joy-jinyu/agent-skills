@@ -6,7 +6,7 @@ const app = document.getElementById("app");
 
 let token = localStorage.getItem(TOKEN_KEY) || "";
 let words = {};
-let choices = { languages: [], themes: [], groups: [], appearances: [], accents: [] };
+let choices = { languages: [], themes: [], groups: [], appearances: [], accents: [], designs: [] };
 let state = null;
 let offline = false;
 let localRules = null;
@@ -663,6 +663,13 @@ function drawGeneral(s) {
   ];
 }
 
+// designTile is a small drawing of an alert window layout; choosing one also shows the real window.
+const designTile = (a) => (name) => h("label", { class: "style design" },
+  h("input", { type: "radio", name: "alert-design", "data-focus": "design-" + name, checked: a.design === name, onchange: async () => { if (await saveAlerts({ design: name })) testAlert(1); } }),
+  h("span", { class: "screen", "aria-hidden": "true" }, h("i", { class: "d-" + name }, h("u"), h("s"), h("s"), h("em"), h("em"))),
+  h("b", {}, t("web.design." + name)));
+const testAlert = (count) => act("POST", "alerts/test", { count });
+
 function drawAlerts(a) {
   const style = (value, label, help, shape) => h("label", { class: "style" },
     h("input", { type: "radio", name: "alert-style", "data-focus": "style-" + value, checked: a.style === value, onchange: () => saveAlerts({ style: value }) }),
@@ -676,6 +683,8 @@ function drawAlerts(a) {
     lead(t("web.set.alerts"), t("web.set.alertsHelp"), toggle("alerts", a.enabled, (on) => saveAlerts({ enabled: on }))),
     a.enabled && h("div", { class: "styles", role: "radiogroup", "aria-label": t("web.set.style") },
       style("window", t("web.set.styleWindow"), t("web.set.styleWindowHelp"), "pop"), style("banner", t("web.set.styleBanner"), t("web.set.styleBannerHelp"), "ban")),
+    a.enabled && a.style === "window" && h("div", { class: "group" }, h("div", {}, h("h3", {}, t("web.set.design")), h("p", { class: "muted small" }, t("web.set.designHelp"))),
+      h("div", { class: "styles three", role: "radiogroup", "aria-label": t("web.set.design") }, choices.designs.map(designTile(a)))),
     a.enabled && card(
       group(t("web.set.kinds"), kind("dm", t("web.set.kindDM")), kind("mention", t("web.set.kindMention")), kind("broadcast", t("web.set.kindBroadcast"))),
       group(t("web.set.people"),
@@ -687,7 +696,8 @@ function drawAlerts(a) {
         h("input", { type: "checkbox", "data-focus": "day-" + n, checked: a.days.includes(n), onchange: (e) => saveAlerts({ days: e.target.checked ? [...a.days, n].sort() : a.days.filter((x) => x !== n) }) }), h("span", {}, dayName(n))))),
         h("div", { class: "inline" }, time("from"), t("web.set.to"), time("to")))),
     a.enabled && card(field(t("web.set.down"), t("web.set.downHelp"), toggle("listener-down", a.listener_down, (on) => saveAlerts({ listener_down: on })))),
-    h("div", {}, h("button", { type: "button", class: "btn", "data-focus": "test", onclick: () => act("POST", "alerts/test", {}) }, icon("alerts"), t("web.set.test"))),
+    h("div", { class: "inline" }, h("button", { type: "button", class: "btn", "data-focus": "test", onclick: () => testAlert(1) }, icon("alerts"), t("web.set.test")),
+      h("button", { type: "button", class: "btn", "data-focus": "test-many", onclick: () => testAlert(3) }, t("web.set.testMany"))),
   ];
 }
 

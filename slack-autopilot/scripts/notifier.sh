@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Native macOS notifications under the skill's own name and icon (the reply arrow with the amber check).
 #   notifier.sh send <title> <subtitle> <body> <group> [<on-click command>]
-#   notifier.sh window <json file>   an alert window that stays until it is dismissed; prints the ids it
-#                                    showed, or nothing when the file's list became empty (see window.swift)
+#   notifier.sh window <json file>   an alert window that stays until its messages are handled; prints
+#                                    their ids, a line at a time (see window.swift)
 #   notifier.sh status | request     the app's notification permission as JSON; request asks the user for it first
 #   notifier.sh settings             opens the app's page in System Settings > Notifications
 #   notifier.sh build
@@ -56,7 +56,7 @@ build() {
   out="$tmp/SlackReview.app/Contents"
   mkdir -p "$out/MacOS" "$out/Resources" "$tmp/icon.iconset" || { rm -rf "$tmp"; return 1; }
   if ! { swiftc -O "$src/icon.swift" -o "$tmp/icon" && "$tmp/icon" "$tmp/icon.png" \
-    && swiftc -O "$src/notifier.swift" "$src/window.swift" "$src/main.swift" -o "$out/MacOS/notifier"; } >"$tmp/build.log" 2>&1; then
+    && swiftc -O "$src/notifier.swift" "$src/window.swift" "$src/designs.swift" "$src/main.swift" -o "$out/MacOS/notifier"; } >"$tmp/build.log" 2>&1; then
     echo "notifier build failed:" >&2; tail -5 "$tmp/build.log" >&2; rm -rf "$tmp"; return 1
   fi
   for s in 16 32 128 256 512; do

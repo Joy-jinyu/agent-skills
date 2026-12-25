@@ -12,13 +12,20 @@ var webText = map[string][5]string{
 	"cli.web.stopped": {"Web console: not running", "网页控制台：未运行", "網頁控制台：未執行", "Web コンソール: 停止中", "웹 콘솔: 실행 중 아님"},
 
 	"web.alert.title":       {"New Slack message", "Slack 新消息", "Slack 新訊息", "Slack の新着メッセージ", "새 Slack 메시지"},
-	"web.alert.titleN":      {"%d Slack alerts", "%d 条 Slack 提醒", "%d 則 Slack 提醒", "Slack の通知 %d 件", "Slack 알림 %d개"},
+	"web.alert.titleN":      {"%d new messages", "%d 条新消息", "%d 則新訊息", "新着メッセージ %d 件", "새 메시지 %d개"},
 	"web.alert.read":        {"Got it", "我知道了", "我知道了", "了解", "확인"},
+	"web.alert.readAll":     {"Got all of these", "以上都知道了", "以上都知道了", "すべて了解", "모두 확인"},
+	"web.alert.testWho1":    {"Alice", "林夏", "林夏", "佐藤", "김하나"},
+	"web.alert.testText1":   {"This is a test. Is anyone using the staging environment right now?", "这是一条测试消息：测试环境现在有人在用吗？", "這是一則測試訊息：測試環境現在有人在用嗎？", "これはテストです。いまテスト環境を使っている人はいますか？", "테스트 메시지입니다. 지금 테스트 환경을 쓰는 사람이 있나요?"},
+	"web.alert.testWho2":    {"Bob", "周远", "周遠", "鈴木", "이두리"},
+	"web.alert.testText2":   {"Can the export file name include the date?", "导出接口的文件名能带上日期吗？", "匯出介面的檔名能帶上日期嗎？", "エクスポートのファイル名に日付を入れられますか？", "내보내기 파일 이름에 날짜를 넣을 수 있나요?"},
+	"web.alert.testWho3":    {"Carol", "陈一", "陳一", "高橋", "박세나"},
+	"web.alert.testText3":   {"Is tonight’s release still on?", "晚上的发布还按原计划吗？", "晚上的發布還按原計畫嗎？", "今夜のリリースは予定どおりですか？", "오늘 밤 배포는 예정대로인가요?"},
+	"web.alert.testWho4":    {"Dan", "许澄", "許澄", "田中", "최네오"},
+	"web.alert.testText4":   {"Thanks!", "谢谢！", "謝謝！", "ありがとうございます！", "감사합니다!"},
 	"web.alert.more":        {"%d more", "还有 %d 条", "還有 %d 則", "ほか %d 件", "%d개 더 있음"},
 	"web.alert.down":        {"Slack listener stopped", "Slack 监听已中断", "Slack 監聽已中斷", "Slack の受信が止まっています", "Slack 수신이 중단됨"},
 	"web.alert.downHelp":    {"New messages are not arriving. Run /slack-autopilot start in your agent.", "现在收不到新消息。请在 Agent 里运行 /slack-autopilot start。", "現在收不到新訊息。請在 Agent 裡執行 /slack-autopilot start。", "新しいメッセージを受信できません。エージェントで /slack-autopilot start を実行してください。", "새 메시지를 받지 못합니다. 에이전트에서 /slack-autopilot start를 실행하세요."},
-	"web.alert.testWho":     {"Test", "测试", "測試", "テスト", "테스트"},
-	"web.alert.testText":    {"Message alerts look like this.", "收到消息时会这样提醒你。", "收到訊息時會這樣提醒你。", "メッセージが届くとこのように表示されます。", "메시지가 오면 이렇게 표시됩니다."},
 	"web.alert.unsupported": {"Desktop alerts need macOS.", "桌面弹窗目前只支持 macOS。", "桌面彈窗目前只支援 macOS。", "デスクトップ通知は macOS でのみ使えます。", "데스크톱 알림은 macOS에서만 지원됩니다."},
 
 	"web.nav.drafts":   {"Drafts", "草稿", "草稿", "下書き", "초안"},
@@ -118,7 +125,16 @@ var webText = map[string][5]string{
 	"web.set.to":              {"to", "至", "至", "〜", "~"},
 	"web.set.down":            {"Tell me when the listener stops", "监听中断时提醒我", "監聽中斷時提醒我", "受信が止まったら知らせる", "수신이 중단되면 알림"},
 	"web.set.downHelp":        {"After 2 minutes without a connection, unless you stopped it yourself.", "断开超过 2 分钟时提醒，你自己停止的除外。", "中斷超過 2 分鐘時提醒，你自己停止的除外。", "接続が 2 分以上切れたとき（自分で停止した場合を除く）。", "2분 이상 연결이 끊기면 알립니다(직접 중지한 경우 제외)."},
-	"web.set.test":            {"Send test alert", "发送测试提醒", "傳送測試提醒", "テスト通知を送る", "테스트 알림 보내기"},
+	"web.set.test":            {"Test with one message", "测试一条", "測試一則", "1 件でテスト", "1개로 테스트"},
+	"web.set.testMany":        {"Test with several", "测试多条", "測試多則", "複数件でテスト", "여러 개로 테스트"},
+	"web.set.design":          {"Pop-up design", "弹窗样式", "彈窗樣式", "ポップアップのデザイン", "팝업 디자인"},
+	"web.set.designHelp":      {"Pick one to see it on your screen.", "点一下就会弹出来给你看。", "點一下就會彈出來給你看。", "選ぶと画面に表示されます。", "선택하면 화면에 표시됩니다."},
+	"web.design.call":         {"Caller", "来电卡", "來電卡", "着信風", "전화 스타일"},
+	"web.design.system":       {"System", "系统风", "系統風", "システム風", "시스템 스타일"},
+	"web.design.bar":          {"Top bar", "黑色长条", "黑色長條", "上部バー", "상단 바"},
+	"web.design.slack":        {"Slack", "Slack 原味", "Slack 原味", "Slack 風", "Slack 스타일"},
+	"web.design.solid":        {"Solid purple", "整块紫", "整塊紫", "紫一色", "보라색 블록"},
+	"web.design.cards":        {"Cards", "独立卡片", "獨立卡片", "カード", "카드"},
 	"web.set.permission":      {"macOS notification permission", "macOS 通知权限", "macOS 通知權限", "macOS の通知の許可", "macOS 알림 권한"},
 	"web.perm.checking":       {"Checking", "检查中", "檢查中", "確認中", "확인 중"},
 	"web.perm.none":           {"Not available. Install the Xcode Command Line Tools (xcode-select --install).", "不可用。请先安装 Xcode 命令行工具（xcode-select --install）。", "無法使用。請先安裝 Xcode 命令列工具（xcode-select --install）。", "利用できません。Xcode Command Line Tools をインストールしてください（xcode-select --install）。", "사용할 수 없습니다. Xcode Command Line Tools를 설치하세요(xcode-select --install)."},
@@ -204,5 +220,5 @@ func webTexts() map[string]any {
 		themeNames[i] = t.Name
 	}
 	return map[string]any{"language": currentLanguage().code, "text": text, "languages": langs, "themes": themeNames, "groups": groupModeNames,
-		"appearances": webAppearances, "accents": webAccents}
+		"appearances": webAppearances, "accents": webAccents, "designs": alertDesigns}
 }

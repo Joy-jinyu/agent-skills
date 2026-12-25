@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -31,26 +32,32 @@ const (
 	notifierUnavailable = 1
 )
 
-// alertItem is one entry of the alert window; scripts/notifier/notifier.swift reads this JSON.
+// alertItem is one entry of the alert window; scripts/notifier/designs.swift reads this JSON.
 type alertItem struct {
 	ID    string `json:"id"`
 	Who   string `json:"who"`
 	Place string `json:"place"`
 	Time  string `json:"time"`
 	Text  string `json:"text"`
+	Link  string `json:"link"` // opens the message in the Slack app; empty: nothing to open
+	Web   string `json:"web"`  // the same in a browser, without the app
 }
 
 type alertWindow struct {
-	Title string      `json:"title"`
-	Items []alertItem `json:"items"`
-	Read  string      `json:"read"`
-	Look  webLook     `json:"look"`
-	More  string      `json:"more"` // "%d" stands for the number of items that do not fit
+	Design  string      `json:"design"`
+	Title   string      `json:"title"`
+	Items   []alertItem `json:"items"`
+	Read    string      `json:"read"`
+	ReadAll string      `json:"readAll"`
+	Open    string      `json:"open"`
+	Look    webLook     `json:"look"`
+	More    string      `json:"more"` // "%d" stands for the number of items that do not fit
 }
 
 type alertResult struct {
-	ids []string // what the user acknowledged; empty when the window closed by itself
-	err error
+	ids    []string // what the user has just handled
+	closed bool     // the window is gone
+	err    error
 }
 
 // alerter shows incoming messages on the desktop. It runs in the web server, on one goroutine (see run); only the
@@ -59,6 +66,7 @@ type alerter struct {
 	store   *Store
 	root    string
 	scripts string // directory of notifier.sh; empty when unknown
+	links   func(m Message) (app, web string)
 
 	open     bool   // an alert window is on screen
 	shown    []byte // its current file content
@@ -69,21 +77,24 @@ type alerter struct {
 	downDone string // the outage already dismissed
 
 	mu      sync.Mutex
-	test    bool
+	test    int // how many sample messages to show
 	lastErr string
 }
 
-func newAlerter(store *Store, root, scripts string) *alerter {
-	return &alerter{store: store, root: root, scripts: scripts, results: make(chan alertResult, 1), lookedUp: map[string]bool{}}
+func newAlerter(store *Store, root, scripts string, links func(Message) (app, web string)) *alerter {
+	return &alerter{store: store, root: root, scripts: scripts, links: links, results: make(chan alertResult, 1), lookedUp: map[string]bool{}}
 }
 
-func (a *alerter) requestTest() {
+// maxTestItems is how many sample messages there are: as many as the window shows at once.
+const maxTestItems = 4
+
+func (a *alerter) requestTest(count int) {
 	a.mu.Lock()
-	a.test = true
+	a.test = min(max(count, 1), maxTestItems)
 	a.mu.Unlock()
 }
 
-func (a *alerter) testing() bool {
+func (a *alerter) testing() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.test
@@ -106,7 +117,7 @@ func (a *alerter) setError(err error) {
 
 func (a *alerter) clearTest() {
 	a.mu.Lock()
-	a.test = false
+	a.test = 0
 	a.mu.Unlock()
 }
 
@@ -119,7 +130,7 @@ func (a *alerter) run(stop <-chan struct{}) {
 		case <-stop:
 			return
 		case res := <-a.results:
-			a.closed(res)
+			a.handle(res)
 		case <-ticker.C:
 			if err := a.step(time.Now()); err != nil {
 				a.setError(err)
@@ -150,11 +161,11 @@ func (a *alerter) step(now time.Time) error {
 		if err != nil {
 			return err
 		}
-		return a.updateWindow(items)
+		return a.updateWindow(cfg.Design, items)
 	}
 	if a.open {
 		// The style was changed while a window is up: close it first, then its messages come as banners.
-		return a.updateWindow([]alertItem{})
+		return a.updateWindow(cfg.Design, []alertItem{})
 	}
 	return a.banners(outage, now)
 }
@@ -251,13 +262,17 @@ func (a *alerter) items(outage *alertItem, now time.Time) ([]alertItem, error) {
 	if outage != nil {
 		items = append(items, *outage)
 	}
-	if a.testing() {
-		items = append(items, alertItem{ID: alertItemTest, Who: T("web.alert.testWho"), Text: T("web.alert.testText")})
+	for i := range a.testing() {
+		n := strconv.Itoa(i + 1)
+		// slack://open only brings Slack forward: a sample has no message to go to.
+		items = append(items, alertItem{ID: alertItemTest + n, Who: T("web.alert.testWho" + n), Place: T("kind.dm"), Time: now.Format(clockLayout),
+			Text: T("web.alert.testText" + n), Link: "slack://open"})
 	}
 	// Newest first: the window shows the top few and counts the rest.
 	slices.Reverse(msgs)
 	for _, m := range msgs {
-		items = append(items, alertItem{ID: strconv.FormatInt(m.ID, 10),
+		app, web := a.links(m)
+		items = append(items, alertItem{Link: app, Web: web, ID: strconv.FormatInt(m.ID, 10),
 			Who: fallback(m.UserName, m.User), Place: messagePlace(m), Time: slackClock(m.TS, now),
 			Text: clipRunes(plainText(m.Text, users), alertTextRunes)})
 	}
@@ -266,7 +281,7 @@ func (a *alerter) items(outage *alertItem, now time.Time) ([]alertItem, error) {
 
 // updateWindow keeps the one alert window in step with the unread alerting messages: it opens it, rewrites its file
 // while it is open, and an empty list closes it.
-func (a *alerter) updateWindow(items []alertItem) error {
+func (a *alerter) updateWindow(design string, items []alertItem) error {
 	if len(items) == 0 && !a.open {
 		return nil
 	}
@@ -278,7 +293,7 @@ func (a *alerter) updateWindow(items []alertItem) error {
 	if err != nil {
 		return err
 	}
-	w := alertWindow{Look: look, Title: title, Items: items, Read: T("web.alert.read"), More: T("web.alert.more")}
+	w := alertWindow{Design: design, Look: look, Title: title, Items: items, Read: T("web.alert.read"), ReadAll: T("web.alert.readAll"), Open: T("web.openSlack"), More: T("web.alert.more")}
 	raw, err := json.Marshal(w)
 	if err != nil {
 		return err
@@ -293,14 +308,19 @@ func (a *alerter) updateWindow(items []alertItem) error {
 	a.shown = raw
 	if !a.open {
 		a.open = true
-		go func() { a.results <- showAlertWindow(a.scripts, path, w) }()
+		go func() {
+			err := showAlertWindow(a.scripts, path, w, func(ids []string) { a.results <- alertResult{ids: ids} })
+			a.results <- alertResult{closed: true, err: err}
+		}()
 	}
 	return nil
 }
 
-// closed marks what the user acknowledged in the window as read.
-func (a *alerter) closed(res alertResult) {
-	a.open, a.shown = false, nil
+// handle marks what the user acknowledged or opened from the window as read.
+func (a *alerter) handle(res alertResult) {
+	if res.closed {
+		a.open, a.shown = false, nil
+	}
 	if res.err != nil {
 		// Nothing can be shown here. Give up on these alerts instead of trying again every second; the messages stay
 		// unread and the page shows the error.
@@ -318,10 +338,11 @@ func (a *alerter) closed(res alertResult) {
 	}
 	var ids []int64
 	for _, id := range res.ids {
-		switch id {
-		case alertItemTest:
+		switch {
+		case strings.HasPrefix(id, alertItemTest):
+			// One click ends the test: the samples are not worth going through one by one.
 			a.clearTest()
-		case alertItemListener:
+		case id == alertItemListener:
 			a.downDone = a.downKey
 		default:
 			if n, err := strconv.ParseInt(id, 10, 64); err == nil {
@@ -339,7 +360,7 @@ func (a *alerter) shownAsBanner(id string) error {
 	if n, err := strconv.ParseInt(id, 10, 64); err == nil {
 		return a.store.setMessageAlert(alertDone, n)
 	}
-	a.closed(alertResult{ids: []string{id}})
+	a.handle(alertResult{ids: []string{id}})
 	return nil
 }
 
@@ -351,7 +372,7 @@ func (a *alerter) banners(outage *alertItem, now time.Time) error {
 	slices.Reverse(items)
 	for _, it := range items {
 		if err := showBanner(a.scripts, a.root, it); err != nil {
-			a.closed(alertResult{err: err})
+			a.handle(alertResult{err: err})
 			return nil
 		}
 		if err := a.shownAsBanner(it.ID); err != nil {
@@ -365,20 +386,31 @@ func notifierCmd(scripts string, args ...string) *exec.Cmd {
 	return exec.Command("bash", append([]string{filepath.Join(scripts, "notifier.sh")}, args...)...)
 }
 
-// showAlertWindow blocks until the window closes. Without the native app it uses a plain macOS alert, which stays up
-// too but cannot change while it is open.
-func showAlertWindow(scripts, path string, w alertWindow) alertResult {
+// showAlertWindow blocks until the window closes and calls handled with the ids the user deals with meanwhile. Without
+// the native app it uses a plain macOS alert, which stays up too but cannot change while it is open.
+func showAlertWindow(scripts, path string, w alertWindow, handled func(ids []string)) error {
 	if runtime.GOOS != "darwin" {
-		return alertResult{err: errors.New(T("web.alert.unsupported"))}
+		return errors.New(T("web.alert.unsupported"))
 	}
 	if scripts != "" {
-		out, err := notifierCmd(scripts, "window", path).Output()
+		cmd := notifierCmd(scripts, "window", path)
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			return err
+		}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		for lines := bufio.NewScanner(out); lines.Scan(); {
+			handled(strings.Fields(lines.Text()))
+		}
+		err = cmd.Wait()
 		var exit *exec.ExitError
 		if err == nil {
-			return alertResult{ids: strings.Fields(string(out))}
+			return nil
 		}
 		if !errors.As(err, &exit) || exit.ExitCode() != notifierUnavailable {
-			return alertResult{err: fmt.Errorf("alert window: %w", err)}
+			return fmt.Errorf("alert window: %w", err)
 		}
 	}
 	var ids, lines []string
@@ -388,13 +420,13 @@ func showAlertWindow(scripts, path string, w alertWindow) alertResult {
 		lines = append(lines, joinMeta(it.Who, it.Place)+"\n"+it.Text)
 	}
 	// Texts go in as arguments, never into the script, so they cannot inject AppleScript.
-	_, err := exec.Command("osascript", "-e", "on run argv",
+	if err := exec.Command("osascript", "-e", "on run argv",
 		"-e", "display alert (item 1 of argv) message (item 2 of argv) as critical buttons {item 3 of argv}", "-e", "end run",
-		w.Title, strings.Join(lines, "\n\n"), w.Read).Output()
-	if err != nil {
-		return alertResult{err: fmt.Errorf("osascript alert: %w", err)}
+		w.Title, strings.Join(lines, "\n\n"), w.Read).Run(); err != nil {
+		return fmt.Errorf("osascript alert: %w", err)
 	}
-	return alertResult{ids: ids}
+	handled(ids)
+	return nil
 }
 
 func showBanner(scripts, root string, it alertItem) error {

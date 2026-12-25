@@ -343,12 +343,15 @@ type webServer struct {
 	codes map[string]time.Time
 	// Slack facts asked for once: the workspace URL (for links) and the directory (for pickers).
 	workspace string
+	team      string
 	directory map[string]directoryCache
 }
 
 func newWebServer(store *Store, root, scripts string, info webInfo, quit func()) *webServer {
-	return &webServer{store: store, root: root, scripts: scripts, info: info, host: fmt.Sprintf("127.0.0.1:%d", info.Port),
-		alerts: newAlerter(store, root, scripts), quit: quit, codes: map[string]time.Time{}, directory: map[string]directoryCache{}}
+	ws := &webServer{store: store, root: root, scripts: scripts, info: info, host: fmt.Sprintf("127.0.0.1:%d", info.Port),
+		quit: quit, codes: map[string]time.Time{}, directory: map[string]directoryCache{}}
+	ws.alerts = newAlerter(store, root, scripts, func(m Message) (string, string) { return ws.appLink(m), ws.permalink(m) })
+	return ws
 }
 
 func listenLoopback(ports ...int) (net.Listener, error) {

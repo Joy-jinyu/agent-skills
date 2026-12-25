@@ -262,9 +262,9 @@ func TestWebSettingsRoundTrip(t *testing.T) {
 		!s.Alerts.Enabled || len(s.Alerts.People) != 1 || s.Look.Appearance != "dark" || s.Look.Accent.Name != "violet" {
 		t.Fatalf("settings not saved: %+v", s)
 	}
-	bad := alerts
-	bad.Days = nil
-	for _, patch := range []map[string]any{{"language": "xx"}, {"notify_interval": 1}, {"theme": "nope"}, {"group_mode": "nope"}, {"alerts": bad},
+	bad, ugly := alerts, alerts
+	bad.Days, ugly.Design = nil, "nope"
+	for _, patch := range []map[string]any{{"language": "xx"}, {"notify_interval": 1}, {"theme": "nope"}, {"group_mode": "nope"}, {"alerts": bad}, {"alerts": ugly},
 		{"appearance": "nope"}, {"accent": "nope"}} {
 		w.call("PUT", "settings", patch, 409)
 	}
@@ -422,7 +422,7 @@ func TestAlertWindow(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(scripts, "notifier.sh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	a := newAlerter(w.store, w.store.root, scripts)
+	a := newAlerter(w.store, w.store.root, scripts, w.server.alerts.links)
 	cfg := defaultAlertSettings()
 	cfg.Enabled = true
 	if err := w.store.SetAlertSettings(cfg); err != nil {
@@ -451,11 +451,14 @@ func TestAlertWindow(t *testing.T) {
 	if err := os.WriteFile(answer, []byte(fmt.Sprintf("%d\n", id)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case res := <-a.results:
-		a.closed(res)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the window did not close")
+	for closed := false; !closed; {
+		select {
+		case res := <-a.results:
+			a.handle(res)
+			closed = res.closed
+		case <-time.After(5 * time.Second):
+			t.Fatal("the window did not close")
+		}
 	}
 	if msgs := w.state().Messages; msgs[0].Read || !msgs[1].Read {
 		t.Fatalf("read flags after dismissing: %+v", msgs)
@@ -482,7 +485,7 @@ func TestAlertWindow(t *testing.T) {
 
 func TestAlertsWhenListenerStops(t *testing.T) {
 	w := newWebTest(t)
-	a := newAlerter(w.store, w.store.root, "")
+	a := newAlerter(w.store, w.store.root, "", w.server.alerts.links)
 	cfg := defaultAlertSettings()
 	cfg.Enabled = true
 	now := time.Now()
@@ -502,7 +505,7 @@ func TestAlertsWhenListenerStops(t *testing.T) {
 	if a.outage(cfg, now.Add(3*time.Minute)) == nil {
 		t.Fatal("no alert for a listener that stayed down")
 	}
-	a.closed(alertResult{ids: []string{alertItemListener}})
+	a.handle(alertResult{ids: []string{alertItemListener}})
 	if a.outage(cfg, now.Add(4*time.Minute)) != nil {
 		t.Fatal("the dismissed outage alerted again")
 	}
@@ -514,6 +517,37 @@ func TestAlertsWhenListenerStops(t *testing.T) {
 	}
 	if a.outage(cfg, now.Add(10*time.Minute)) == nil {
 		t.Fatal("no alert for the next outage")
+	}
+}
+
+func TestAlertLinksGoToTheMessage(t *testing.T) {
+	fakeSlackctl(t, `echo '{"url":"https://example.slack.com/","team_id":"T0000000001"}'`)
+	w := newWebTest(t)
+	m := Message{Channel: "C0000000001", TS: "1.2", ThreadTS: "1.1"}
+	if app, web := w.server.alerts.links(m); app != "" || web != "" {
+		t.Fatalf("links before the workspace is known: %q %q", app, web)
+	}
+	w.server.loadWorkspace()
+	app, web := w.server.alerts.links(m)
+	if app != "slack://channel?id=C0000000001&message=1.2&team=T0000000001&thread_ts=1.1" ||
+		web != "https://example.slack.com/archives/C0000000001/p12?thread_ts=1.1&cid=C0000000001" {
+		t.Fatalf("links: %q %q", app, web)
+	}
+}
+
+// TestAlertDesignsAreDrawn: every design the settings offer has a name and a layout in the window ("call" is its default).
+func TestAlertDesignsAreDrawn(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "notifier", "designs.swift"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range alertDesigns {
+		if webText["web.design."+d][0] == "" {
+			t.Errorf("design %s has no name", d)
+		}
+		if d != alertDesigns[0] && !strings.Contains(string(src), `case "`+d+`":`) {
+			t.Errorf("design %s is not drawn", d)
+		}
 	}
 }
 

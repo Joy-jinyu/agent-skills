@@ -118,9 +118,14 @@ func (ws *webServer) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/directory", ws.handleDirectory)
 	mux.HandleFunc("GET /api/local-rules", ws.handleLocalRules)
 	mux.HandleFunc("PUT /api/local-rules", ws.handleSaveLocalRules)
-	mux.HandleFunc("POST /api/alerts/test", func(w http.ResponseWriter, _ *http.Request) {
-		ws.alerts.requestTest()
-		writeJSON(w, struct{}{})
+	mux.HandleFunc("POST /api/alerts/test", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Count int `json:"count"`
+		}
+		if readJSON(w, r, &in) {
+			ws.alerts.requestTest(in.Count)
+			writeJSON(w, struct{}{})
+		}
 	})
 	mux.HandleFunc("GET /api/notifier", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, readNotifierInfo(ws.scripts, "status"))
@@ -470,7 +475,8 @@ func (ws *webServer) handleDirectory(w http.ResponseWriter, r *http.Request) {
 // loadWorkspace asks slackctl once for the workspace URL that message links start with.
 func (ws *webServer) loadWorkspace() {
 	var auth struct {
-		URL string `json:"url"`
+		URL    string `json:"url"`
+		TeamID string `json:"team_id"`
 	}
 	if err := runSlackctlJSON(&auth, "auth", "test"); err != nil {
 		return
@@ -480,7 +486,7 @@ func (ws *webServer) loadWorkspace() {
 		return
 	}
 	ws.mu.Lock()
-	ws.workspace = "https://" + u.Host
+	ws.workspace, ws.team = "https://"+u.Host, auth.TeamID
 	ws.mu.Unlock()
 }
 
@@ -497,6 +503,21 @@ func (ws *webServer) permalink(m Message) string {
 		link += "?thread_ts=" + m.ThreadTS + "&cid=" + m.Channel
 	}
 	return link
+}
+
+// appLink opens the message in the Slack app, without a browser tab; empty while the workspace is unknown.
+func (ws *webServer) appLink(m Message) string {
+	ws.mu.Lock()
+	team := ws.team
+	ws.mu.Unlock()
+	if team == "" {
+		return ""
+	}
+	q := url.Values{"team": {team}, "id": {m.Channel}, "message": {m.TS}}
+	if m.ThreadTS != "" && m.ThreadTS != m.TS {
+		q.Set("thread_ts", m.ThreadTS)
+	}
+	return "slack://channel?" + q.Encode()
 }
 
 type localRules struct {
