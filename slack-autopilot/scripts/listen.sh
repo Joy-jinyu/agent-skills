@@ -37,6 +37,7 @@ work_dir="$(mktemp -d)"
 child_pids=()
 auth_sleep=""
 writer_pid=""
+relay_pid=""
 watchdog_pid=""
 stop_detail=""
 # The relay's failure detail, written by on_exit when the watchdog found the relay gone (marker relay_dead).
@@ -57,12 +58,16 @@ write_state() {
 # state writer is then let drain (it ends when fd 3 closes), and stopped is written last; it never replaces failed.
 on_exit() {
   local p
+  # A second signal (the relay sends one when stdout is gone) must not cut this short.
+  trap '' INT TERM HUP
   # The watchdog first, so stopping the relay here is not reported as the relay failing.
   : >"$work_dir/exiting"
   [[ -n "$watchdog_pid" ]] && kill "$watchdog_pid" 2>/dev/null
   for p in "${child_pids[@]}" $auth_sleep; do
     kill "$p" 2>/dev/null
   done
+  # The relay stores the messages it still holds before it ends (at most relayDrain + recorderDrain, see relay.go).
+  [[ -n "$relay_pid" ]] && wait "$relay_pid" 2>/dev/null
   if [[ -n "$writer_pid" ]]; then
     exec 3>&-
     wait "$writer_pid" 2>/dev/null

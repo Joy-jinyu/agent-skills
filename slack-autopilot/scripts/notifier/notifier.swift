@@ -5,7 +5,7 @@ import UserNotifications
 //   notifier --title T [--subtitle S] [--body B] [--group G] [--on-click CMD]
 // A click relaunches the app, which runs CMD with /bin/sh and quits. When notifications are not allowed for the app,
 // the same text goes out through osascript instead, so an alert is never lost (it then shows Script Editor's icon).
-final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+final class BannerDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private var args: [String: String] = [:]
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -51,10 +51,10 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
         done = true
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        // Text goes in as arguments, never into the script, so quotes in names cannot inject AppleScript.
+        // Text goes in as arguments after --, never into the script: without --, a title that starts with -e would run.
         p.arguments = ["-e", "on run argv", "-e",
                        "display notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv)",
-                       "-e", "end run", title, args["subtitle"] ?? "", args["body"] ?? ""]
+                       "-e", "end run", "--", title, args["subtitle"] ?? "", args["body"] ?? ""]
         try? p.run()
         p.waitUntilExit()
         quit(p.terminationStatus == 0 ? 0 : 1)
@@ -82,9 +82,3 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
         NSApp.terminate(nil)
     }
 }
-
-let app = NSApplication.shared
-let delegate = Delegate()
-app.delegate = delegate
-app.setActivationPolicy(.accessory)
-app.run()

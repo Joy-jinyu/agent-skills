@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -17,7 +18,7 @@ import (
 // taskPollEvery is how often the relay looks for task requests from the console, unless --poll says otherwise.
 const taskPollEvery = 3 * time.Second
 
-// relayLogName is the file under the data directory where the relay notes its errors (task poll, wake words), once
+// relayLogName is the file under the data directory where the relay notes its errors (task poll, wake words, messages), once
 // per distinct error; they never go to stdout or stderr, which an agent may read as one stream.
 const relayLogName = "listen.log"
 
@@ -46,7 +47,28 @@ func runListenRelay(root string, args []string) int {
 
 	r := &relay{root: *homeFlag, listener: *listener, reset: true}
 	defer r.close()
+	rec := startRecorder(*homeFlag)
+	defer rec.stop()
+	// listen.sh stops the relay with SIGTERM. The main loop may be blocked on stdout then, so the messages still queued
+	// or still in the FIFO are stored from here.
 	lines := make(chan string)
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	go func() {
+		<-term
+		for end, open := time.After(relayDrain), true; open; {
+			select {
+			case line, ok := <-lines:
+				if open = ok; ok {
+					rec.add(line)
+				}
+			case <-end:
+				open = false
+			}
+		}
+		rec.stop()
+		os.Exit(0)
+	}()
 	go readLines(*from, lines, func(err error) { appendRelayLog(r.root, "read: "+err.Error()) })
 
 	ticker := time.NewTicker(*poll)
@@ -61,10 +83,17 @@ func runListenRelay(root string, args []string) int {
 				return 0
 			}
 			if strings.HasPrefix(line, selfLinePrefix) {
+				rec.add(line)
 				if line, ok = r.wakeLine(line); !ok {
 					continue
 				}
+				if !r.write(line) {
+					return 1
+				}
+				continue
 			}
+			// Stored first: a message the agent never gets because stdout is gone must still reach the web console.
+			rec.add(line)
 			if !r.write(line) {
 				return 1
 			}
@@ -138,6 +167,68 @@ func (r *relay) openStore(what string) bool {
 	}
 	r.store = s
 	return true
+}
+
+// recorder stores the lines' messages for the web console on its own goroutine and database connection, so a busy
+// database never delays what the agent gets. A failure is only logged.
+type recorder struct {
+	relay relay // its store and log only
+	lines chan string
+	done  chan struct{}
+
+	mu      sync.Mutex
+	stopped bool // lines is closed
+}
+
+const (
+	recorderQueue = 1000
+	// relayDrain is how long a stopped relay reads on when its FIFO does not end.
+	relayDrain = time.Second
+	// recorderDrain bounds how long the listener's exit waits for messages not stored yet.
+	recorderDrain = 6 * time.Second
+)
+
+func startRecorder(root string) *recorder {
+	rec := &recorder{relay: relay{root: root}, lines: make(chan string, recorderQueue), done: make(chan struct{})}
+	go func() {
+		defer close(rec.done)
+		defer rec.relay.close()
+		for line := range rec.lines {
+			if !rec.relay.openStore("messages") {
+				continue
+			}
+			if err := rec.relay.store.RecordListenLine(line, time.Now()); err != nil {
+				rec.relay.logOnce("messages", err)
+			}
+		}
+	}()
+	return rec
+}
+
+func (rec *recorder) add(line string) {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.stopped {
+		return
+	}
+	select {
+	case rec.lines <- line:
+	default:
+		appendRelayLog(rec.relay.root, "messages: queue full, one message not stored")
+	}
+}
+
+func (rec *recorder) stop() {
+	rec.mu.Lock()
+	if !rec.stopped {
+		rec.stopped = true
+		close(rec.lines)
+	}
+	rec.mu.Unlock()
+	select {
+	case <-rec.done:
+	case <-time.After(recorderDrain):
+	}
 }
 
 // ownPostPoll is how often the relay re-checks a draft being posted in the message's channel, for at most

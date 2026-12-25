@@ -93,10 +93,13 @@ type Store struct {
 }
 
 func openStore(root string) (*Store, error) {
-	if err := os.MkdirAll(root, 0o755); err != nil {
+	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, fmt.Errorf("create root dir %s: %w", root, err)
 	}
 	dbPath := filepath.Join(root, "autopilot.db")
+	if err := makeDBPrivate(dbPath); err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
@@ -123,6 +126,37 @@ func openStore(root string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// makeDBPrivate keeps other users of this machine out of the database, which holds private messages: it creates the file
+// for its owner only and tightens files an earlier version left readable. SQLite gives new -wal and -shm files the
+// database's own mode. An existing database is never opened here: closing it would drop the locks SQLite holds on it
+// through this process's other connections, and another process would then delete the WAL they still write to.
+func makeDBPrivate(dbPath string) error {
+	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err == nil {
+		err = f.Close()
+	}
+	if err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("open sqlite %s: %w", dbPath, err)
+	}
+	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		fi, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode().Perm()&0o077 == 0 {
+			continue
+		}
+		// Another process may delete the -wal and -shm files at any moment.
+		if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("make %s private: %w", path, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -165,7 +199,10 @@ CREATE TABLE IF NOT EXISTS app_state (
 	if err := ensureAutosendSchema(s.db); err != nil {
 		return err
 	}
-	return ensureTaskSchema(s.db)
+	if err := ensureTaskSchema(s.db); err != nil {
+		return err
+	}
+	return ensureMessageSchema(s.db)
 }
 
 const timestampLayout = "2006-01-02 15:04:05"
@@ -376,6 +413,17 @@ func (s *Store) AddDraft(input Draft) (Draft, error) {
 	return d, err
 }
 
+// AddEditedCopy keeps an edit of a draft that a newer one superseded meanwhile: the text becomes its own pending
+// draft for the same conversation, next to the newer one, with auto-send held.
+func (s *Store) AddEditedCopy(edited Draft) (Draft, error) {
+	return s.AddDraft(Draft{
+		Topic: edited.Topic, Context: edited.Context, Evidence: edited.Evidence, Question: edited.Question,
+		Body: edited.Body, Meta: DraftMeta{To: edited.Meta.To, Channel: edited.Meta.Channel, ThreadTS: edited.Meta.ThreadTS,
+			Source: edited.Meta.Source, RecipientUser: edited.Meta.RecipientUser},
+		AutoSendCancelled: true,
+	})
+}
+
 // supersedeResult is what AddDraftSuperseding did to the conversation's other pending drafts.
 type supersedeResult struct {
 	// Superseded moved to skipped with superseded_by set.
@@ -479,7 +527,11 @@ func (s *Store) addDraft(input Draft, supersede bool) (Draft, supersedeResult, e
 	if input.Seq == 0 {
 		var maxSeq int
 		_ = tx.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM drafts WHERE id LIKE ?`, datePrefix+"-%").Scan(&maxSeq)
-		input.Seq = maxSeq + 1
+		floor, err := draftSeqFloor(tx, datePrefix)
+		if err != nil {
+			return Draft{}, supersedeResult{}, err
+		}
+		input.Seq = max(maxSeq, floor) + 1
 	}
 	if input.Topic == "" {
 		input.Topic = slugifyTopic(input.Meta.To)
@@ -716,19 +768,28 @@ func (s *Store) ResolvePendingSelection(drafts []Draft) (int, string, error) {
 
 // UpdateDraft saves edits to a pending draft; changing the body, channel or thread cancels auto-send in the
 // same statement, so an auto-sender can never post text the user has not approved.
-func (s *Store) UpdateDraft(d Draft) error {
+func (s *Store) UpdateDraft(d Draft) error { return s.updateDraft(d, nil) }
+
+// errChangedMeanwhile refuses a change based on a text that is no longer the draft's.
+var errChangedMeanwhile = errors.New("changed meanwhile")
+
+// UpdateDraftFrom is UpdateDraft for an edit that started from the body base; it fails with errChangedMeanwhile when
+// the draft was rewritten since.
+func (s *Store) UpdateDraftFrom(d Draft, base string) error { return s.updateDraft(d, &base) }
+
+func (s *Store) updateDraft(d Draft, base *string) error {
 	res, err := s.db.Exec(`
 		UPDATE drafts
 		SET auto_send_cancelled = CASE WHEN body = ? AND channel = ? AND thread_ts = ? THEN auto_send_cancelled ELSE 1 END,
 		    auto_send_at = CASE WHEN body = ? AND channel = ? AND thread_ts = ? THEN auto_send_at ELSE '' END,
 		    recipient = ?, channel = ?, thread_ts = ?, source = ?,
 		    context = ?, evidence = ?, body = ?, question = ?, updated_at = ?
-		WHERE id = ? AND status = 'pending'
+		WHERE id = ? AND status = 'pending' AND (? IS NULL OR body = ?)
 	`,
 		d.Body, d.Meta.Channel, d.Meta.ThreadTS,
 		d.Body, d.Meta.Channel, d.Meta.ThreadTS,
 		d.Meta.To, d.Meta.Channel, d.Meta.ThreadTS, d.Meta.Source,
-		d.Context, d.Evidence, d.Body, d.Question, nowTimestamp(), d.ID,
+		d.Context, d.Evidence, d.Body, d.Question, nowTimestamp(), d.ID, base, base,
 	)
 	if err != nil {
 		return err
@@ -738,6 +799,9 @@ func (s *Store) UpdateDraft(d Draft) error {
 		var status string
 		if err := s.db.QueryRow(`SELECT status FROM drafts WHERE id = ?`, d.ID).Scan(&status); err != nil {
 			return fmt.Errorf("draft not found: %s", d.ID)
+		}
+		if status == "pending" {
+			return errChangedMeanwhile
 		}
 		return fmt.Errorf("draft is %s, already sent or handled, not changed: %s", status, d.ID)
 	}
@@ -800,7 +864,20 @@ func (s *Store) MarkSent(id, token, sentTS string) error {
 	return tx.Commit()
 }
 
-func (s *Store) SendDraft(id string) (Draft, error) {
+func (s *Store) SendDraft(id string) (Draft, error) { return s.sendDraft(id, nil) }
+
+// shownDraft is what the user approved: the text and where it goes.
+type shownDraft struct {
+	Body, Channel, ThreadTS string
+}
+
+// SendDraftShowing sends the draft only if it is still what shown says; otherwise it fails with errChangedMeanwhile
+// and nothing is posted.
+func (s *Store) SendDraftShowing(id string, shown shownDraft) (Draft, error) {
+	return s.sendDraft(id, &shown)
+}
+
+func (s *Store) sendDraft(id string, shown *shownDraft) (Draft, error) {
 	if id == "" {
 		var err error
 		id, err = s.GetCurrentID()
@@ -832,6 +909,10 @@ func (s *Store) SendDraft(id string) (Draft, error) {
 	// Post the text as stored at claim time; an edit between the first read and the claim must not be lost.
 	if d, err = s.GetDraft(d.ID); err != nil {
 		return Draft{}, s.releaseFailedSend(id, token, err)
+	}
+	// A claimed draft cannot be edited any more, so this check holds until it is posted.
+	if shown != nil && *shown != (shownDraft{d.Body, d.Meta.Channel, d.Meta.ThreadTS}) {
+		return Draft{}, s.releaseFailedSend(id, token, errChangedMeanwhile)
 	}
 	return s.postClaimed(d, token)
 }

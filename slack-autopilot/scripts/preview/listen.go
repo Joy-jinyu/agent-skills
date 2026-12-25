@@ -176,7 +176,10 @@ type listenStatus struct {
 
 // pidAlive is true only for a running listen.sh: the pid exists (EPERM means it belongs to someone else, so it
 // still counts) and its command line names listen.sh, so a reused pid does not keep a dead listener alive.
-func pidAlive(pid int) bool {
+func pidAlive(pid int) bool { return pidRuns(pid, "listen.sh") }
+
+// pidRuns reports whether pid exists and its command line names script.
+func pidRuns(pid int, script string) bool {
 	if pid <= 0 {
 		return false
 	}
@@ -184,7 +187,7 @@ func pidAlive(pid int) bool {
 		return false
 	}
 	out, err := exec.Command("ps", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
-	return err == nil && strings.Contains(string(out), "listen.sh")
+	return err == nil && strings.Contains(string(out), script)
 }
 
 // ListenStatus reads the listener state and resolves its effective state.

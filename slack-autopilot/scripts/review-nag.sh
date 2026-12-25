@@ -7,7 +7,8 @@
 # skipped, or superseded by a newer draft for the same conversation) are not announced. The switch and the interval
 # live in the database (`autopilot.sh notify`, or N / i in the console) and are re-read every loop.
 # On macOS with swiftc it is a native notification under the skill's own name and icon (scripts/notifier.sh), split into
-# who and where, what happened, and the draft; a click brings the draft console forward. Otherwise it is a terminal
+# who and where, what happened, and the draft; a click opens the web console, or else brings the terminal draft console
+# forward. Otherwise it is a terminal
 # notification (OSC 9, shown by iTerm2 and similar) written straight to a tmux client's tty: the client of
 # $NAG_SESSION if set, otherwise the most recently active client; without tmux it falls back to a macOS notification
 # (elsewhere there is none, and the log says so).
@@ -108,7 +109,7 @@ terminal_open_cmd() {
 # own icon; a click brings the draft console forward. It fails when the app is unavailable, so the caller falls back.
 native_notify() {
   [ "$(uname -s)" = Darwin ] && command -v swiftc >/dev/null 2>&1 || return 1
-  local card title subtitle body group target tmux_bin click=""
+  local card title subtitle body group target tmux_bin web_click click=""
   card="$(bash "$scripts_dir/autopilot.sh" notify card "$@" 2>/dev/null)" && [ -n "$card" ] || return 1
   title="$(printf '%s' "$card" | jq -r '.title' 2>/dev/null)" || return 1
   subtitle="$(printf '%s' "$card" | jq -r '.subtitle' 2>/dev/null)" || return 1
@@ -122,6 +123,13 @@ native_notify() {
   # console the terminal still comes forward. Each click appends what it did to click.log in the data directory.
   local log="$state_dir/click.log"
   printf -v click '{ exec >>%q; } 2>/dev/null; exec 2>&1; printf "%%s %%s\\n" "$(date "+%%F %%T")" %q' "$log" "click $1 ${2:-} target=${target:-none}"
+  # With the web console running (and its open-at-start setting on), the page is the console: a click opens it instead.
+  if web_click="$(bash "$scripts_dir/autopilot.sh" web click-command 2>/dev/null)" && [ -n "$web_click" ]; then
+    printf -v click '%s; %s; echo "  web=$?"' "$click" "$web_click"
+    bash "$scripts_dir/notifier.sh" send "$title" "$subtitle" "$body" "$group" "$click" || return 1
+    echo "$(date +%T) notified via the notifier app: $*"
+    return 0
+  fi
   if [ -n "$target" ] && [ -n "$tmux_bin" ]; then
     printf -v click '%s; %q switch-client -t %q; a=$?; %q select-window -t %q; b=$?; %q select-pane -t %q; echo "  tmux switch=$a window=$b pane=$?"' \
       "$click" "$tmux_bin" "$target" "$tmux_bin" "$target" "$tmux_bin" "$target"
@@ -144,7 +152,7 @@ notify() {
   else
     # The message and title are arguments, never part of the script, so quotes in names cannot inject AppleScript.
     title="$(nag_text title 2>/dev/null)" && [ -n "$title" ] || title="Slack draft console"
-    osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title (item 2 of argv)' -e 'end run' "$msg" "$title" 2>/dev/null &&
+    osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title (item 2 of argv)' -e 'end run' -- "$msg" "$title" 2>/dev/null &&
       echo "$(date +%T) notified via osascript: $msg" ||
       echo "$(date +%T) could not notify (needs a tmux client or macOS): $msg"
   fi
