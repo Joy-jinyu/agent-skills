@@ -670,9 +670,12 @@ func TestWebRefusalsUseTheSavedLanguage(t *testing.T) {
 	if _, err := w.store.claimForSend(d.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	for _, action := range []string{"hold", "task"} {
-		if got := w.call("POST", "drafts/"+d.ID+"/"+action, map[string]any{}, 409); !strings.Contains(got, "正在发送") {
+	for _, action := range []string{"hold", "task", "send", "skip", "release"} {
+		if got := w.call("POST", "drafts/"+d.ID+"/"+action, map[string]any{"base": d.Body}, 409); !strings.Contains(got, "正在发送") {
 			t.Errorf("%s of a draft being sent answered %s", action, got)
 		}
+	}
+	if got := w.call("PUT", "drafts/"+d.ID, map[string]any{"base": d.Body, "body": "new"}, 409); !strings.Contains(got, "正在发送") {
+		t.Errorf("saving a draft being sent answered %s", got)
 	}
 }

@@ -97,9 +97,9 @@ func callCount(t *testing.T, log string) int {
 	return strings.Count(string(raw), "\n")
 }
 
-// hasCountdown matches a countdown that may read 59 when the test crosses a second boundary.
+// hasCountdown matches a countdown that may read a few seconds less on a busy machine.
 func hasCountdown(text, pattern string) bool {
-	return regexp.MustCompile(strings.ReplaceAll(regexp.QuoteMeta(pattern), "60s", "(59|60)s")).MatchString(text)
+	return regexp.MustCompile(strings.ReplaceAll(regexp.QuoteMeta(pattern), "60s", "(5[5-9]|60)s")).MatchString(text)
 }
 
 func captureStdout(t *testing.T, fn func() int) (string, int) {

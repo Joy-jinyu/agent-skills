@@ -248,8 +248,13 @@ function applyLook(look) {
 // button is still down, so it waits. A press counts only briefly: a menu or a drag may never report its end.
 const PRESS_MS = 600;
 let composing = null, pressedUntil = 0;
-// A held Enter would press the button again, or the one that took its place.
-addEventListener("keydown", (e) => { if (e.repeat && e.key === "Enter" && e.target.matches?.("button")) e.preventDefault(); }, true);
+// A held Enter acts once: what it opened or moved the focus to must not get it too. Only text it began in goes on.
+let enterFrom = null;
+addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  if (!e.repeat) enterFrom = e.target;
+  else if (e.target !== enterFrom || !e.target.matches("textarea")) e.preventDefault();
+}, true);
 addEventListener("compositionstart", (e) => { composing = e.target; });
 // Later, because some browsers report the composed text only after this event.
 addEventListener("compositionend", () => { composing = null; setTimeout(render); });
@@ -607,14 +612,14 @@ function renderMessages() {
       await act(...request);
       if (![document.body, parts?.page].includes(document.activeElement)) return;
       const left = new Map([...(parts?.page?.querySelectorAll(".thread") ?? [])].map((el) => [el.dataset.key, el]));
-      left.get(near.find((key) => left.has(key)))?.focus();
+      left.get(near.find((key) => left.has(key)))?.focus({ preventScroll: true });
     };
     const mark = (ids, read) => change("POST", "messages/read", { ids, read });
     const remove = (ids) => change("DELETE", "messages", { ids });
     const bin = (ids, label) => h("button", { type: "button", class: "btn quiet icon", "aria-label": label, title: label, onclick: () => remove(ids) }, icon("trash"));
     const thread = ([key, msgs]) => {
       const last = msgs.at(-1), unread = msgs.filter((m) => !m.read), name = last.user_name || last.user;
-      return h("li", { class: "thread", tabIndex: -1, "data-key": key }, avatar(name), h("div", {},
+      return h("li", { class: "thread", tabIndex: -1, "data-key": key, "data-focus": "thread-" + key }, avatar(name), h("div", {},
         h("div", { class: "thread-top" }, h("b", { class: "clip", title: name }, name), h("span", { class: "muted small clip", title: last.place }, last.place),
           h("div", { class: "inline push" }, last.link && h("a", { class: "btn quiet", href: last.link, target: "_blank", rel: "noreferrer noopener", title: t("web.openSlack"), "aria-label": t("web.openSlack") }, icon("out"), h("span", {}, t("web.openSlack"))),
           h("button", { type: "button", class: "btn quiet", "data-focus": "mark-" + msgs[0].id, onclick: () => mark((unread.length ? unread : [last]).map((m) => m.id), unread.length > 0) }, unread.length > 0 && icon("check"), t(unread.length ? "web.markRead" : "web.markUnread")),
