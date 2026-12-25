@@ -128,7 +128,7 @@ async function api(method, path, body) {
     method,
     headers: { "X-Autopilot-Token": token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
     body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  }).catch(() => { throw new Error(t("web.offline")); });
   // The console no longer has this address: its name was changed in another tab.
   // Text being typed stays on screen.
   if (res.status === 403 && !dirty() && rulesText === null) throw new SignedOut();
@@ -195,7 +195,11 @@ function region(el, key, build) {
   el.replaceChildren(...[build()].flat().filter(Boolean));
   drawn.set(el, k);
   const now = was?.dataset.focus && el.querySelector(`[data-focus="${CSS.escape(was.dataset.focus)}"]`);
-  if (!now) return;
+  if (!now) {
+    // What had the focus is gone: Tab goes on from here instead of from the top of the page.
+    if (was) { el.tabIndex = -1; el.focus({ preventScroll: true }); }
+    return;
+  }
   now.focus({ preventScroll: true });
   if (now.matches("textarea, input[type=text]")) { now.setSelectionRange(from, to); now.scrollTop = scrollTop; }
 }
@@ -334,13 +338,14 @@ function duration(sec) {
   return both.join(/^(zh|ja)/.test(lang) ? "" : " ");
 }
 
-const shortDate = (s) => {
-  // "2006-01-02 15:04", local time: only the clock for today.
-  const [day, clock = ""] = (s || "").split(/[ T]/);
-  const now = new Date();
-  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-  return day === today ? clock.slice(0, 5) : `${day.slice(5)} ${clock.slice(0, 5)}`;
-};
+// shortTime is only the clock for today, with the date before it otherwise.
+function shortTime(at) {
+  if (Number.isNaN(at.getTime())) return "";
+  const day = at.toDateString() === new Date().toDateString() ? {} : { month: "numeric", day: "numeric" };
+  return at.toLocaleString(state.settings.language, { ...day, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+}
+// shortDate reads "2006-01-02 15:04", local time.
+const shortDate = (s) => shortTime(new Date((s || "").replace(" ", "T")));
 
 // countdown says when the draft goes out, or that nothing is running that would send it.
 const countdown = (d) => (state.nag_running ? t("web.autoIn", duration(d.seconds_left)) : t("web.autoStopped"));
@@ -360,7 +365,10 @@ function renderDrafts() {
 
   if (!parts.rows?.isConnected) {
     parts.tabs = h("div", { class: "seg", role: "group" });
-    parts.rows = h("div", { class: "rows" });
+    parts.rows = h("div", { class: "rows", onkeydown: (e) => {
+      const to = { ArrowDown: "nextElementSibling", ArrowUp: "previousElementSibling" }[e.key];
+      if (to) { e.preventDefault(); e.target[to]?.focus(); }
+    } });
     parts.search = h("input", { type: "search", value: ui.query, oninput: (e) => { ui.query = e.target.value; render(); } });
     parts.list.replaceChildren(h("div", { class: "list-head" }, parts.tabs, h("div", { class: "find" }, icon("search"), parts.search)), h("div", { class: "scroll" }, parts.rows));
   }
@@ -374,7 +382,7 @@ function renderDrafts() {
       h("button", { type: "button", class: "row", "data-focus": "draft-" + d.id, "aria-current": String(d.id === ui.draft), onclick: () => selectDraft(d.id) },
         avatar(d.meta.to || d.topic),
         h("span", { class: "row-in" },
-          h("span", { class: "row-top" }, h("b", { class: "clip" }, d.meta.to || d.topic), h("span", { class: "muted small clip" }, d.place), h("span", { class: "muted small num push" }, shortDate(d.meta.created))),
+          h("span", { class: "row-top" }, h("b", { class: "clip", title: d.meta.to || d.topic }, d.meta.to || d.topic), h("span", { class: "muted small clip", title: d.place }, d.place), h("span", { class: "muted small num push" }, shortDate(d.sent_at || d.meta.created))),
           h("span", { class: "row-text" }, d.question_plain || d.body_plain), draftBadge(d)))));
 
   const listed = state.drafts.find((x) => x.id === ui.draft);
@@ -417,7 +425,7 @@ function drawLeft(listed, drafts) {
       onkeydown: (e) => { if (e.repeat || e.metaKey || e.ctrlKey) e.preventDefault(); },
       onclick: () => { selectDraft(next.id); parts.detail.querySelector("textarea")?.focus({ preventScroll: true }); } }, t(newer ? "web.showNewer" : "web.next"))
       : h("p", {}, t(ui.box === "pending" ? "web.noDrafts" : "web.noneHere"))));
-  if (shown && document.activeElement === document.body) parts.detail.querySelector("button")?.focus({ preventScroll: true });
+  if (shown && [document.body, parts.detail].includes(document.activeElement)) parts.detail.querySelector("button")?.focus({ preventScroll: true });
   shown = null;
 }
 
@@ -443,7 +451,8 @@ function drawDraft(d, moved) {
     discard.hidden = !dirty();
     save.hidden = !dirty() || over;
     send.hidden = !pending && !d.superseded_by;
-    skip.hidden = task.hidden = dirty();
+    skip.hidden = dirty();
+    task.hidden = dirty() || d.task_active;
     for (const b of all) b.disabled = busy;
     send.disabled = busy || !edit.text.trim() || Date.now() < settledAt;
   };
@@ -495,23 +504,24 @@ function drawDraft(d, moved) {
   const name = d.meta.to || d.topic;
   const when = shortDate(d.sent_at || d.meta.created);
   const why = (label, body) => body && h("div", {}, h("h3", {}, label), h("div", { class: "pre" }, linked(body)));
-  const link = /^https:\/\//.test(d.meta.source || "") && h("a", { class: "btn push", href: d.meta.source, target: "_blank", rel: "noreferrer noopener" }, icon("out"), t("web.openSlack"));
+  const link = /^https:\/\//.test(d.meta.source || "") && h("a", { class: "btn push", title: t("web.openSlack"), "aria-label": t("web.openSlack"), href: d.meta.source, target: "_blank", rel: "noreferrer noopener" }, icon("out"), h("span", {}, t("web.openSlack")));
   const remove = () => actLeavingEdit("DELETE", path);
   const bin = !(over && dirty()) && d.status !== "sending" && !d.task_active && h("button", { type: "button", class: "btn quiet icon" + (link ? "" : " push"), "aria-label": t("web.delete"), title: t("web.delete"),
     onclick: () => (pending ? dialog(t("web.deleteDraftTitle"), t("web.deleteDraftHelp"), "", t("web.delete"), remove, true) : remove()) }, icon("trash"));
   const compose = (editable || pending) && h("div", { class: "compose" },
     pending && d.seconds_left !== null && [h("div", { class: "clock" }, h("span", { class: "countdown num" }), h("button", { type: "button", class: "btn push", onclick: () => act("POST", path + "/hold", {}) }, t("web.autoHold"))), h("div", { class: "fuse" })],
-    h("div", { class: "compose-top" }, h("h3", {}, t("web.replyTo", name))),
+    h("div", { class: "compose-top" }, h("h3", { class: "clip", title: name }, t("web.replyTo", name))),
     text,
-    h("div", { class: "compose-foot" }, skip, task, discard, h("span", { class: "push" }), save, send));
+    h("div", { class: "compose-foot" }, skip, task, discard, h("div", { class: "inline push" }, save, send)));
   return h("div", { class: "talk" },
-    h("div", { class: "who" }, avatar(name, "big"), h("div", {}, h("h1", { class: "clip" }, name), h("p", { class: "muted num clip" }, [d.place, when].filter(Boolean).join(" · "))), link, bin),
+    h("div", { class: "who" }, avatar(name, "big"), h("div", {}, h("h1", { class: "clip", title: name }, name), h("p", { class: "muted num clip", title: d.place }, [d.place, when].filter(Boolean).join(" · "))), link, bin),
     over && dirty() && h("div", { class: "banner", role: "alert" }, t(d.status === "sent" ? "web.sentEdit" : "web.goneEdit")),
     d.superseded_by && h("div", { class: "banner calm" }, t("web.superseded")),
     d.status === "sending" && d.sending_stuck && h("div", { class: "banner" },
       h("div", {}, h("b", {}, t("web.stuck")), h("p", { class: "small" }, t("web.stuckHelp"))),
-      h("button", { type: "button", class: "btn push", onclick: () => act("POST", path + "/skip", {}) }, t("web.stuckPosted")),
-      h("button", { type: "button", class: "btn", onclick: () => act("POST", path + "/release", {}) }, t("web.stuckNotPosted"))),
+      h("div", { class: "inline push" },
+        h("button", { type: "button", class: "btn", onclick: () => act("POST", path + "/skip", {}) }, t("web.stuckPosted")),
+        h("button", { type: "button", class: "btn", onclick: () => act("POST", path + "/release", {}) }, t("web.stuckNotPosted")))),
     taskStrip(d, path),
     h("div", { class: "cols" },
       h("div", { class: "flow" },
@@ -550,11 +560,7 @@ function askTask(d) {
 
 // ---- Messages ----
 
-const slackTime = (ts) => {
-  const at = new Date(Number(ts) * 1000);
-  const sameDay = at.toDateString() === new Date().toDateString();
-  return at.toLocaleString(state.settings.language, sameDay ? { hour: "2-digit", minute: "2-digit" } : { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
-};
+const slackTime = (ts) => shortTime(new Date(Number(ts) * 1000));
 
 // conversations groups messages by where they were written, the newest conversation first, its lines in order.
 function conversations(list) {
@@ -577,7 +583,7 @@ function renderMessages() {
     const thread = (msgs) => {
       const last = msgs.at(-1), unread = msgs.filter((m) => !m.read), name = last.user_name || last.user;
       return h("li", { class: "thread" }, avatar(name), h("div", {},
-        h("div", { class: "thread-top" }, h("b", { class: "clip" }, name), h("span", { class: "muted small clip" }, last.place),
+        h("div", { class: "thread-top" }, h("b", { class: "clip", title: name }, name), h("span", { class: "muted small clip", title: last.place }, last.place),
           last.link && h("a", { class: "btn quiet push", href: last.link, target: "_blank", rel: "noreferrer noopener", title: t("web.openSlack") }, icon("out"), t("web.openSlack")),
           h("button", { type: "button", class: "btn quiet" + (last.link ? "" : " push"), "data-focus": "mark-" + msgs[0].id, onclick: () => mark((unread.length ? unread : [last]).map((m) => m.id), unread.length > 0) }, unread.length > 0 && icon("check"), t(unread.length ? "web.markRead" : "web.markUnread")),
           msgs.length > 1 && bin(msgs.map((m) => m.id), t("web.deleteThread"))),
@@ -622,7 +628,7 @@ const field = (label, help, control) => {
 const toggle = (name, checked, onchange) => h("input", { type: "checkbox", role: "switch", class: "switch", "data-focus": name, checked, onchange: (e) => onchange(e.target.checked) });
 const select = (name, value, options, onchange) => h("select", { "data-focus": name, onchange: (e) => onchange(e.target.value) },
   options.map(([v, label]) => h("option", { value: v, selected: String(v) === String(value) }, label)));
-const chip = (label, remove, person) => h("li", { class: "chip" }, person && avatar(label, "tiny"), h("span", { class: "clip" }, label),
+const chip = (label, remove, person) => h("li", { class: "chip" }, person && avatar(label, "tiny"), h("span", { class: "clip", title: label }, label),
   h("button", { type: "button", "aria-label": `${t("web.set.remove")} ${label}`, title: t("web.set.remove"), onclick: remove }, icon("close")));
 
 // withCurrent keeps a value set elsewhere (the CLI takes any) selectable next to the presets.
@@ -673,7 +679,10 @@ function picker(name, kind, placeholder, pick) {
 }
 
 // lead is a section's title, what it does, and its main switch.
-const lead = (title, help, control) => h("div", { class: "lead" }, h("div", {}, h("h1", {}, title), h("p", {}, help)), control);
+const lead = (title, help, control) => {
+  control?.setAttribute("aria-label", title);
+  return h("div", { class: "lead" }, h("div", {}, h("h1", {}, title), h("p", {}, help)), control);
+};
 const card = (...rows) => h("div", { class: "card" }, rows.flat().filter(Boolean));
 const group = (label, ...body) => h("div", { class: "group", role: "group", "aria-label": label }, h("h3", {}, label), ...body);
 
@@ -696,6 +705,7 @@ function renderSettings() {
   region(parts.prefsNav, [ui.section, lang], () => h("div", { class: "nav" }, Object.entries(SECTIONS).map(([id, sec]) =>
     h("button", { type: "button", "data-focus": "section-" + id, "aria-current": ui.section === id ? "page" : null, onclick: () => { ui.section = id; render(); } }, icon(id), h("span", {}, t(sec.title))))));
   if (parts.section !== ui.section) {
+    parts.prefsNav.querySelector("[aria-current]").scrollIntoView({ block: "nearest", inline: "center" });
     parts.section = ui.section;
     parts.main = h("div", { class: "prefs-in-main" });
     parts.permission = h("div", {});
@@ -735,6 +745,7 @@ async function putDomain({ name, use_port80 }) {
   try {
     // The page may have to move to another address, where what is being typed is lost.
     if (location.hostname === state.settings.domain.name && (dirty() || rulesText !== null)) throw new Error(t("web.unsaved"));
+    app.inert = location.hostname === state.settings.domain.name; // the page may leave: nothing typed now could be kept
     const out = await api("PUT", "domain", { name, use_port80 });
     if (domainText === name) domainText = null;
     // This page is no longer served where it is: go on at the new address.
@@ -746,6 +757,8 @@ async function putDomain({ name, use_port80 }) {
   } catch (err) {
     if (err instanceof SignedOut) return gate();
     toast(err.message);
+  } finally {
+    app.inert = false;
   }
   drawn.delete(parts?.main);
   await refresh();
@@ -808,7 +821,7 @@ function drawAlerts(a) {
   const kind = (key, label) => h("label", { class: "check" }, h("input", { type: "checkbox", "data-focus": "kind-" + key, checked: a[key], onchange: ({ target: { checked } }) => saveAlerts(() => ({ [key]: checked })) }), h("span", {}, label));
   const dayName = (n) => new Date(2024, 0, n).toLocaleDateString(state.settings.language, { weekday: "short" }); // 1 January 2024 was a Monday
   const times = { from: a.from, to: a.to }; // as last saved: the fields can outlive a
-  const time = (key) => h("input", { type: "time", "data-focus": key, "aria-label": `${t("web.set.hours")} ${key}`, value: a[key], required: true,
+  const time = (key) => h("input", { type: "time", "data-focus": key, "aria-label": t("web.set.hours." + key), value: a[key], required: true,
     // Saved when the field is left: a time input reports a change after every digit.
     onblur: ({ target: { value } }) => {
       if (!value || value === times[key]) return;

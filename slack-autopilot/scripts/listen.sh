@@ -30,7 +30,7 @@
 # SLACK_AUTOPILOT_LISTEN_WATCHDOG_MS (watchdog interval, 5000), SLACK_AUTOPILOT_LISTEN_TASK_POLL_MS (the relay's task
 # poll interval; its own default, 3000, when unset).
 
-scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+scripts_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 pid=$$
 parent=$PPID
 work_dir="$(mktemp -d)"

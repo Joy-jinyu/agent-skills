@@ -87,7 +87,7 @@ var webText = map[string][5]string{
 	"web.stuckNotPosted": {"It was not posted", "没有发出", "沒有送出", "送信されていない", "전송되지 않음"},
 	"web.superseded":     {"Replaced by a newer draft", "已被更新的草稿取代", "已被更新的草稿取代", "新しい下書きに置き換えられました", "새 초안으로 대체됨"},
 	"web.sentToast":      {"Sent to %s", "已发送给 %s", "已傳送給 %s", "%s に送信しました", "%s에게 전송함"},
-	"web.unsaved":        {"Unsaved changes", "有未保存的修改", "有未儲存的修改", "未保存の変更", "저장되지 않은 변경"},
+	"web.unsaved":        {"Save or discard your changes first.", "请先保存或放弃修改。", "請先儲存或放棄修改。", "先に変更を保存するか破棄してください。", "먼저 변경 사항을 저장하거나 취소하세요."},
 
 	"web.delete":           {"Delete", "删除", "刪除", "削除", "삭제"},
 	"web.deleteThread":     {"Delete all from this conversation", "删除这段对话的全部消息", "刪除這段對話的全部訊息", "この会話のメッセージをすべて削除", "이 대화의 메시지 모두 삭제"},
@@ -130,6 +130,8 @@ var webText = map[string][5]string{
 	"web.set.scheduleHelp":    {"Messages that arrive outside these hours alert you when the next period starts.", "其他时间收到的消息，会在下个工作时段开始时提醒。", "其他時間收到的訊息，會在下個工作時段開始時提醒。", "時間外に届いたメッセージは、次の時間帯の開始時に通知します。", "시간 외에 온 메시지는 다음 시간대가 시작될 때 알립니다."},
 	"web.set.days":            {"Days", "星期", "星期", "曜日", "요일"},
 	"web.set.hours":           {"Hours", "时间", "時間", "時間", "시간"},
+	"web.set.hours.from":      {"Start time", "开始时间", "開始時間", "開始時刻", "시작 시간"},
+	"web.set.hours.to":        {"End time", "结束时间", "結束時間", "終了時刻", "종료 시간"},
 	"web.set.to":              {"to", "至", "至", "〜", "~"},
 	"web.set.down":            {"Tell me when the listener stops", "监听中断时提醒我", "監聽中斷時提醒我", "受信が止まったら知らせる", "수신이 중단되면 알림"},
 	"web.set.downHelp":        {"After 2 minutes without a connection, unless you stopped it yourself.", "断开超过 2 分钟时提醒，你自己停止的除外。", "中斷超過 2 分鐘時提醒，你自己停止的除外。", "接続が 2 分以上切れたとき（自分で停止した場合を除く）。", "2분 이상 연결이 끊기면 알립니다(직접 중지한 경우 제외)."},

@@ -13,7 +13,7 @@
 # permission to an app bundle that Launch Services registers (a temporary directory was refused). It shows no Dock
 # icon and does not stay running: it posts one notification and quits, and a click relaunches it to run the command.
 set -u
-scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+scripts_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 src="$scripts_dir/notifier"
 app="${SLACK_AUTOPILOT_NOTIFIER_APP:-$HOME/Applications/SlackReview.app}"
 # Notification Center caches an app's icon by bundle id, and early prototypes used local.slack-autopilot.notifier with

@@ -3,7 +3,7 @@
 # Pass --rebuild to force a rebuild, or --print-bin to print the binary's path (nothing is built or run).
 set -euo pipefail
 
-scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+scripts_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 src_dir="$scripts_dir/preview"
 # One binary per copy of the skill (installed, a clone, a worktree), keyed by a hash of this scripts directory: with
 # one shared binary, a copy whose sources are older than it would run another copy's build. FNV-1a in plain bash,

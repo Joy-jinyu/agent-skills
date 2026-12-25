@@ -8,7 +8,7 @@ set -u
 target="$1"; file="$2"
 MAX_WAIT="${MAX_WAIT:-900}"
 [ -s "$file" ] || { echo "empty message file: $file"; exit 1; }
-scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+scripts_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 bash "$scripts_dir/pane-wait-idle.sh" "$target" "$MAX_WAIT" || exit $?
 
