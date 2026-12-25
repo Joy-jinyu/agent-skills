@@ -300,6 +300,7 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; margi
 .rules { display: block; width: 100%; min-height: 24rem; padding: 1rem 1.125rem; border: 1px solid var(--edge); border-radius: var(--r3); background: var(--raised); font: 400 .8125rem/1.75 ui-monospace, "SF Mono", Menlo, "PingFang SC", monospace; resize: vertical; }
 code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .8125rem; overflow-wrap: anywhere; }
 
+.command { padding: .5rem .75rem; border-radius: var(--r2); background: var(--hover); user-select: all; }
 .pre code { padding: .0625rem .3125rem; border-radius: var(--r1); background: var(--hover); }
 
 /* Overlays */
@@ -327,6 +328,8 @@ dialog input[type=text] { width: 100%; }
   .split { grid-template-columns: 17rem minmax(0, 1fr); }
 }
 @media (max-width: 46rem) {
+  .field:has(form) { grid-template-columns: minmax(0, 1fr); padding-block: .875rem; }
+  .field form input { flex: 1; min-width: 0; }
   .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .side { flex-direction: row; align-items: center; gap: .5rem; padding: .5rem .75rem; }
   .brand { padding: 0; }

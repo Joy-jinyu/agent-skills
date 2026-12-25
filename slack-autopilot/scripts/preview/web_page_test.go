@@ -69,7 +69,7 @@ func TestWebWritesNeedTheToken(t *testing.T) {
 	for _, c := range [][2]string{
 		{"PUT", "drafts/" + d.ID}, {"DELETE", "drafts/" + d.ID}, {"POST", "drafts/" + d.ID + "/send"}, {"POST", "drafts/" + d.ID + "/skip"},
 		{"PUT", "settings"}, {"PUT", "local-rules"}, {"POST", "messages/read"}, {"DELETE", "messages"}, {"POST", "rules"},
-		{"DELETE", "rules"}, {"POST", "wake"}, {"DELETE", "wake"}, {"DELETE", "data"}, {"POST", "alerts/test"},
+		{"DELETE", "rules"}, {"POST", "wake"}, {"DELETE", "wake"}, {"DELETE", "data"}, {"POST", "alerts/test"}, {"PUT", "domain"},
 	} {
 		for _, token := range []string{"", "wrong"} {
 			if rec := w.request(c[0], "/api/"+c[1], `{}`, token, "127.0.0.1:1234"); rec.Code != 401 {
