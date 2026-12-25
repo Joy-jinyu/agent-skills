@@ -9,7 +9,8 @@
 # On macOS with swiftc it is a native notification under the skill's own name and icon (scripts/notifier.sh), split into
 # who and where, what happened, and the draft; a click brings the draft console forward. Otherwise it is a terminal
 # notification (OSC 9, shown by iTerm2 and similar) written straight to a tmux client's tty: the client of
-# $NAG_SESSION if set, otherwise the most recently active client; without tmux it falls back to a macOS notification.
+# $NAG_SESSION if set, otherwise the most recently active client; without tmux it falls back to a macOS notification
+# (elsewhere there is none, and the log says so).
 # Every loop it also sends drafts whose auto-send countdown has ended (`autopilot.sh autosend due`) and notifies each one.
 # Drafts being sent get no review reminder; once stuck in sending (5 min or more) it asks the user to check Slack instead.
 # A draft whose task is with the agent (`autopilot.sh task`, queued or running for less than 4 hours: a task the agent
@@ -143,8 +144,9 @@ notify() {
   else
     # The message and title are arguments, never part of the script, so quotes in names cannot inject AppleScript.
     title="$(nag_text title 2>/dev/null)" && [ -n "$title" ] || title="Slack draft console"
-    osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title (item 2 of argv)' -e 'end run' "$msg" "$title" 2>/dev/null
-    echo "$(date +%T) notified via osascript: $msg"
+    osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title (item 2 of argv)' -e 'end run' "$msg" "$title" 2>/dev/null &&
+      echo "$(date +%T) notified via osascript: $msg" ||
+      echo "$(date +%T) could not notify (needs a tmux client or macOS): $msg"
   fi
 }
 

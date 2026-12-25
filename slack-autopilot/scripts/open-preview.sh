@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Finds an existing Slack draft console preview panel, or opens one in the user's current multiplexer or terminal.
+# Finds an existing Slack draft console preview panel for this data directory, or opens one in the user's current multiplexer or terminal.
 # Does not require tmux: checks tmux, Zellij, GNU screen, WezTerm, Kitty, and macOS iTerm2 / Terminal.app in turn,
 # falls back to a tmux session only when tmux is installed, and otherwise prints the command to run manually (exit 1).
 # Exit codes: 0 already open or opened; 1 no supported multiplexer/terminal available (manual command printed).
@@ -7,34 +7,26 @@ set -u
 
 scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 preview_sh="$scripts_dir/preview.sh"
+# Data directory this run uses, resolved the way the console does (main.go).
+data_dir="${SLACK_AUTOPILOT_HOME:-${HOME:-}/.slack-autopilot}"
 check_only=0
 if [[ "${1:-}" == "--check" ]]; then
   check_only=1
 fi
 
 # Build both argv (for multiplexers/terminals that exec directly) and a shell command string (for shell-evaluated launchers).
-preview_argv=(bash "$preview_sh")
-printf -v preview_cmd 'bash %q' "$preview_sh"
-if [[ -n "${SLACK_AUTOPILOT_HOME:-}" ]]; then
-  preview_argv=(env "SLACK_AUTOPILOT_HOME=$SLACK_AUTOPILOT_HOME" bash "$preview_sh")
-  printf -v preview_cmd 'env SLACK_AUTOPILOT_HOME=%q %s' "$SLACK_AUTOPILOT_HOME" "$preview_cmd"
-fi
+# The data directory is always passed: a new window otherwise inherits the multiplexer server's SLACK_AUTOPILOT_HOME.
+preview_argv=(env "SLACK_AUTOPILOT_HOME=$data_dir" bash "$preview_sh")
+printf -v preview_cmd 'env SLACK_AUTOPILOT_HOME=%q bash %q' "$data_dir" "$preview_sh"
+
+# ps escapes non-ASCII paths unless the locale is UTF-8, and agents often run without one.
+case "${OSTYPE:-}" in
+  darwin*) utf8_locale=en_US.UTF-8 ;;
+  *) utf8_locale=C.UTF-8 ;;
+esac
 
 # Shared awk helpers to recognize a running preview.sh, autopilot.sh preview, or autopilot preview command accurately.
-# Used by both find_tmux_preview and find_process_preview.
 read -r -d '' preview_awk_lib <<'AWK' || true
-function strip_outer_quotes(s,   first, last, rem) {
-  if (length(s) >= 2) {
-    first = substr(s, 1, 1)
-    last = substr(s, length(s), 1)
-    if ((first == "\"" && last == "\"") || (first == "'" && last == "'")) {
-      rem = next_token(s)
-      if (rem == "") return tok
-    }
-  }
-  return s
-}
-
 # Extracts the first token from s (handling quotes and backslash-escaped spaces) into global tok and returns the rest.
 function next_token(s,   q, i, c, len) {
   sub(/^[[:space:]]+/, "", s)
@@ -79,8 +71,7 @@ function is_shell(s) {
   return (s ~ /(^|\/)(ba|z)?sh$/)
 }
 
-function is_preview_cmd(cmd, unwrap,   rest, prog, script_tok, arg_tok, prefix) {
-  if (unwrap) cmd = strip_outer_quotes(cmd)
+function is_preview_cmd(cmd,   rest, prog, script_tok, arg_tok, prefix) {
   sub(/^[[:space:]]+/, "", cmd)
   if (cmd == "") return 0
 
@@ -136,48 +127,86 @@ function is_preview_cmd(cmd, unwrap,   rest, prog, script_tok, arg_tok, prefix) 
 }
 AWK
 
-# Look for an existing preview pane in tmux (when tmux is installed and a server is running).
-find_tmux_preview() {
-  command -v tmux >/dev/null 2>&1 || return 1
-  tmux list-panes -a -F $'#{session_name}:#{window_name}\t#{pane_current_command}\t#{pane_start_command}' 2>/dev/null |
-    awk -F'\t' "$preview_awk_lib"'
-      $2 == "autopilot" || is_preview_cmd($3, 1) {
-        print $1
-        found = 1
-        exit
-      }
-      END { exit (found ? 0 : 1) }
-    '
-}
-
-# Look for an existing preview panel running in any terminal or multiplexer (outside or inside tmux).
-find_process_preview() {
-  ps ax -o pid=,command= 2>/dev/null |
+# List this user's running preview panels, in any terminal or multiplexer, as "pid<TAB>tty<TAB>command" lines.
+# Processes are the only source: a tmux pane keeps its start command after the console in it has quit.
+list_previews() {
+  LC_ALL=$utf8_locale ps xww -o pid=,tty=,command= 2>/dev/null |
     awk -v self="$$" "$preview_awk_lib"'
       {
         pid = $1
+        tty = $2
         if (pid == self) next
         cmd = $0
-        sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "", cmd)
-        if (is_preview_cmd(cmd, 0)) {
-          print pid
-          found = 1
-          exit
-        }
+        sub(/^[[:space:]]*[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", cmd)
+        if (is_preview_cmd(cmd)) print pid "\t" tty "\t" cmd
       }
-      END { exit (found ? 0 : 1) }
     '
 }
 
-# Print an existing preview panel if one is already running.
-if target="$(find_tmux_preview)" && [[ -n "$target" ]]; then
-  echo "already open in tmux $target"
+# Print the value of a variable in "ps eww" output; empty when it is unset. Values may contain spaces, so one ends where
+# the next NAME= starts (names may hold % . -, as in exported bash functions).
+env_value() {
+  local text="$1" name="$2" value=""
+  local var="[[:space:]]$name=(.*)\$"
+  local next_var='^(.*)[[:space:]][A-Za-z_][A-Za-z0-9_.%-]*='
+  if [[ "$text" =~ $var ]]; then
+    value="${BASH_REMATCH[1]}"
+    # The leading space lets the next NAME= match when this value is empty.
+    value=" $value"
+    while [[ "$value" =~ $next_var ]]; do value="${BASH_REMATCH[1]}"; done
+    value="${value# }"
+  fi
+  printf '%s' "$value"
+}
+
+# Print the data directory of a running panel: its --home flag, else its environment, else the default.
+# Fails when the environment cannot be read.
+preview_data_dir() {
+  local pid="$1" cmd="$2" full value panel_home
+  local home_flag='[[:space:]]--?home[=[:space:]](.+)$'
+  if [[ "$cmd" =~ $home_flag ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  full="$(LC_ALL=$utf8_locale ps eww -o command= -p "$pid" 2>/dev/null)"
+  value="$(env_value "$full" SLACK_AUTOPILOT_HOME)"
+  if [[ -z "$value" ]]; then
+    panel_home="$(env_value "$full" HOME)"
+    [[ -n "$panel_home" ]] || return 1
+    value="$panel_home/.slack-autopilot"
+  fi
+  printf '%s' "$value"
+}
+
+canonical_dir() {
+  (CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || printf '%s' "${1%/}"
+}
+
+# Print "session:index (window name)" of the tmux pane on a tty; fails when no pane has it.
+tmux_window_of_tty() {
+  command -v tmux >/dev/null 2>&1 || return 1
+  # Separated by a space: tmux replaces a tab with "_" outside a UTF-8 locale.
+  tmux list-panes -a -F '#{pane_tty} #{session_name}:#{window_index} (#{window_name})' 2>/dev/null |
+    awk -v tty="/dev/$1" '$1 == tty { print substr($0, length($1) + 2); found = 1; exit } END { exit (found ? 0 : 1) }'
+}
+
+# Reuse a panel already running for this data directory. One whose directory cannot be read counts as a match, so an
+# unreadable environment never leads to a duplicate panel.
+while IFS=$'\t' read -r pid tty cmd; do
+  [[ -n "$pid" ]] || continue
+  if other_dir="$(preview_data_dir "$pid" "$cmd")" &&
+    [[ "$(canonical_dir "$other_dir")" != "$(canonical_dir "$data_dir")" ]]; then
+    continue
+  fi
+  if target="$(tmux_window_of_tty "$tty")"; then
+    echo "already open in tmux $target"
+  elif [[ "$tty" == *"?"* ]]; then
+    echo "already open (pid $pid)"
+  else
+    echo "already open (pid $pid) on $tty"
+  fi
   exit 0
-fi
-if pid="$(find_process_preview)" && [[ -n "$pid" ]]; then
-  echo "already open (pid $pid)"
-  exit 0
-fi
+done <<<"$(list_previews)"
 
 if (( check_only )); then
   echo "not running"
@@ -186,18 +215,21 @@ if (( check_only )); then
 fi
 
 open_in_tmux() {
-  local session="$1" create_session="${2:-0}"
+  local session="$1" create_session="${2:-0}" pane window
   command -v tmux >/dev/null 2>&1 || return 1
   if (( create_session )); then
-    tmux has-session -t "$session" 2>/dev/null || tmux new-session -d -s "$session" || return 1
+    tmux has-session -t "=$session" 2>/dev/null || tmux new-session -d -s "$session" || return 1
   fi
-  tmux new-window -d -t "$session" -n slack-review "$preview_cmd" || return 1
+  # "=name:" is an exact session name; a bare "0" would be read as a window index.
+  read -r pane window <<<"$(tmux new-window -d -P -F '#{pane_id} #{window_index}' -t "=$session:" -n slack-review "$preview_cmd")"
+  [[ -n "$pane" ]] || return 1
   sleep 0.5
-  tmux capture-pane -p -t "$session:slack-review" >/dev/null 2>&1 || return 1
+  # Check by pane ID: another window may already be named slack-review.
+  tmux capture-pane -p -t "$pane" >/dev/null 2>&1 || return 1
   if (( create_session )); then
-    echo "opened in tmux $session:slack-review (attach with: tmux attach -t $session)"
+    echo "opened in tmux $session:$window (slack-review; attach with: tmux attach -t $session)"
   else
-    echo "opened in tmux $session:slack-review"
+    echo "opened in tmux $session:$window (slack-review)"
   fi
   return 0
 }
