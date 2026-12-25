@@ -145,7 +145,7 @@ After the user agrees:
 
 1. `git worktree add -b <branch> <worktree root>/<topic> origin/<default branch>`. Take the branch naming and the worktree root from `local.md`; by default use `<type>/<topic>` and a `worktrees/` directory next to the repository.
 2. Write the task brief to a scratch file: decisions made, evidence, files, and constraints (no commit or push, scoped tests, browser checks for UI work, the expected hand-back format).
-3. Open a new window: `tmux new-window -d -t <session> -n <topic> -c <worktree> "<agent command> 'Read and carry out <task file>'"`
+3. Open a new window: `tmux new-window -d -t "=<session>:" -n <topic> -c <worktree> "<agent command> 'Read and carry out <task file>'"`
    - `<session>`: inside tmux (`$TMUX` is set), the current session from `tmux display-message -p '#S'`; outside tmux, a `slack-autopilot` session, created with `tmux new-session -d -s slack-autopilot` if missing.
    - `<agent command>`: `$SLACK_AUTOPILOT_AGENT_CMD` if set; otherwise the current runtime's own CLI (Claude Code → `claude`, Codex → `codex`). Keep that CLI's default permission mode; do not hardcode one here.
 4. Once the new window has started working (its screen is changing), run `bash <skill dir>/scripts/pane-wait-idle.sh <session>:<topic> 14400` in the background. The script only tells you the window stopped, not that the task is done. Handle its exit code:
