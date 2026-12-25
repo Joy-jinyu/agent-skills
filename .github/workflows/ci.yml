@@ -29,6 +29,8 @@ jobs:
         with:
           go-version-file: slack-autopilot/scripts/preview/go.mod
           cache-dependency-path: slack-autopilot/scripts/preview/go.sum
+      - name: tmux (for the open-preview.sh tests)
+        run: tmux -V || { sudo apt-get update && sudo apt-get install -y tmux; }
       - name: gofmt
         run: |
           unformatted="$(gofmt -l .)"
