@@ -8,8 +8,8 @@
 #   notifier.sh build
 # Exit 0 means the notification was handed to the app; 1 means it is unavailable here (not macOS, no swiftc, or the
 # build failed), so the caller falls back to its terminal or osascript notification.
-# The app is built from scripts/notifier/*.swift with the system swiftc on first use, and rebuilt when those sources
-# change or the console language renames it. It lives in ~/Applications because macOS only grants notification
+# The app is built from scripts/notifier/*.swift with the system swiftc on first use, and rebuilt when it was made from
+# other sources (another copy of the skill builds the same app) or the console language renames it. It lives in ~/Applications because macOS only grants notification
 # permission to an app bundle that Launch Services registers (a temporary directory was refused). It shows no Dock
 # icon and does not stay running: it posts one notification and quits, and a click relaunches it to run the command.
 set -u
@@ -32,20 +32,15 @@ available() {
     && command -v codesign >/dev/null 2>&1 && command -v plutil >/dev/null 2>&1
 }
 
-# build_key identifies what a build is made from (the sources' mtimes, the bundle id and the display name), so a failed build is not
-# retried on every send: it is retried only once the sources or the name change.
-build_key() {
-  local f
-  for f in "$src"/*.swift; do stat -f '%m' "$f"; done
-  printf '%s %s' "$bundle_id" "$1"
-}
+source_hash() { cat "$src"/*.swift | cksum | tr ' ' '-'; }
+
+# build_key identifies what a build is made from (the sources, the bundle id and the display name), so a failed build is
+# not retried on every send: it is retried only once the sources or the name change.
+build_key() { printf '%s %s %s' "$(source_hash)" "$bundle_id" "$1"; }
 
 needs_build() {
-  local bin="$app/Contents/MacOS/notifier" f
-  [ -x "$bin" ] || return 0
-  for f in "$src"/*.swift; do
-    [ "$f" -nt "$bin" ] && return 0
-  done
+  [ -x "$app/Contents/MacOS/notifier" ] || return 0
+  [ "$(plutil -extract SourceHash raw -o - "$app/Contents/Info.plist" 2>/dev/null)" != "$(source_hash)" ] && return 0
   [ "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null)" != "$bundle_id" ] && return 0
   [ "$(plutil -extract CFBundleDisplayName raw -o - "$app/Contents/Info.plist" 2>/dev/null)" != "$1" ]
 }
@@ -70,6 +65,7 @@ build() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>$bundle_id</string>
+<key>SourceHash</key><string>$(source_hash)</string>
 <key>CFBundleName</key><string>SlackReview</string>
 <key>CFBundleDisplayName</key><string></string>
 <key>CFBundleExecutable</key><string>notifier</string>
@@ -121,8 +117,8 @@ case "${1:-}" in
   window)
     [ $# -eq 2 ] || { echo "usage: notifier.sh window <json file>" >&2; exit 2; }
     ensure_built || exit 1
-    # Run directly, not through open, so the answer comes back on stdout.
-    "$app/Contents/MacOS/notifier" --window "$2" || exit 3
+    # Run directly, not through open, so the answer comes back on stdout; exec, so the window sees its server die.
+    exec "$app/Contents/MacOS/notifier" --window "$2"
     ;;
   status | request)
     ensure_built || exit 1

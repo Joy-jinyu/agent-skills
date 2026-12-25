@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -40,6 +41,8 @@ const (
 	webCodeTTL     = time.Minute
 	webBodyMax     = 1 << 20
 	webStartWait   = 8 * time.Second
+	webLockWait    = 5 * time.Second // longer than alertStopWait: a stopping server keeps the lock that long
+	alertStopWait  = 3 * time.Second
 
 	stateWebAutoOpen = "web_auto_open"
 	// scriptsDirEnv is set by autopilot.sh; the server needs it to run notifier.sh.
@@ -126,10 +129,22 @@ type webPing struct {
 	Build string `json:"build"`
 }
 
-// runningWeb returns the running server; ok is false when none answers.
+// webLocked reports whether a server holds root's lock.
+func webLocked(root string) bool {
+	f, err := os.Open(filepath.Join(root, webLockName))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	return errors.Is(syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB), syscall.EWOULDBLOCK)
+}
+
+// runningWeb returns the running server; ok is false when none answers. Nothing is asked unless the lock is held and the
+// process that wrote web.json is alive (a server that is starting has the lock before it writes its own): another
+// program may have taken the port since, and the request would hand it the token.
 func runningWeb(root string) (webInfo, bool) {
 	info, err := readWebInfo(root)
-	if err != nil || info.Port == 0 {
+	if err != nil || info.Port == 0 || info.PID <= 0 || syscall.Kill(info.PID, 0) != nil || !webLocked(root) {
 		return info, false
 	}
 	var ping webPing
@@ -146,11 +161,11 @@ func (s *Store) WebAutoOpen() (bool, error) {
 }
 
 func openURL(url string) error {
-	opener := "open"
 	if runtime.GOOS == "linux" {
-		opener = "xdg-open"
+		// Not waited for: xdg-open may run the browser in the foreground.
+		return exec.Command("xdg-open", url).Start()
 	}
-	return exec.Command(opener, url).Run()
+	return exec.Command("open", url).Run()
 }
 
 // openWebPage opens the page signed in, on view (drafts, messages or settings; empty keeps the page's own choice).
@@ -195,7 +210,7 @@ func startWeb(root string) (webInfo, error) {
 	if err != nil {
 		return webInfo{}, err
 	}
-	if err := os.MkdirAll(root, 0o755); err != nil {
+	if err := os.MkdirAll(root, 0o700); err != nil {
 		return webInfo{}, err
 	}
 	logPath := filepath.Join(root, webLogName)
@@ -285,7 +300,10 @@ func runWebCLI(root string, args []string) int {
 	case "start":
 		_, err = startWeb(home)
 		if err == nil && autoOpen && !*noOpen {
-			err = openWebPage(home, view)
+			// The server runs either way: print its address below.
+			if openErr := openWebPage(home, view); openErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: could not open the browser: %v\n", openErr)
+			}
 		}
 	case "open":
 		if _, err = startWeb(home); err == nil {
@@ -338,6 +356,8 @@ type webServer struct {
 	host    string
 	alerts  *alerter
 	quit    func()
+	// stopping makes ping fail, so that nobody takes a server that is about to exit for a running one.
+	stopping atomic.Bool
 
 	mu    sync.Mutex
 	codes map[string]time.Time
@@ -366,7 +386,7 @@ func listenLoopback(ports ...int) (net.Listener, error) {
 }
 
 func serveWeb(root string, port int) error {
-	if err := os.MkdirAll(root, 0o755); err != nil {
+	if err := os.MkdirAll(root, 0o700); err != nil {
 		return err
 	}
 	// The lock lives as long as the process, so two starts at once never leave two servers alerting twice.
@@ -375,16 +395,22 @@ func serveWeb(root string, port int) error {
 		return err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return errors.New("another web console is running for this data directory")
+	// A server that is just stopping, or a webLocked probe, holds the lock for a moment.
+	for deadline := time.Now().Add(webLockWait); ; time.Sleep(20 * time.Millisecond) {
+		if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			return errors.New("another web console is running for this data directory")
+		}
+	}
+	// notifier.sh names its app in the language saved in this data directory.
+	if err := os.Setenv("SLACK_AUTOPILOT_HOME", root); err != nil {
+		return err
 	}
 	// The port and token stay the same across restarts, so an open or bookmarked page keeps working.
 	info, _ := readWebInfo(root)
-	if info.Token == "" {
-		if info.Token, err = randomHex(32); err != nil {
-			return err
-		}
-	}
+	savedPort := info.Port
 	ports := []int{info.Port, webDefaultPort, 0}
 	if port != 0 {
 		ports = []int{port}
@@ -396,6 +422,12 @@ func serveWeb(root string, port int) error {
 		return err
 	}
 	info.Port, info.PID, info.Build = ln.Addr().(*net.TCPAddr).Port, os.Getpid(), buildID()
+	// On a new port the token is new too: whatever program took the old port may have been sent the old one.
+	if info.Token == "" || info.Port != savedPort {
+		if info.Token, err = randomHex(32); err != nil {
+			return err
+		}
+	}
 	raw, err := json.Marshal(info)
 	if err != nil {
 		return err
@@ -417,12 +449,20 @@ func serveWeb(root string, port int) error {
 
 	ws := newWebServer(store, root, os.Getenv(scriptsDirEnv), info, quit)
 	go ws.loadWorkspace()
-	go ws.alerts.run(stop)
+	alertsDone := make(chan struct{})
+	go func() { defer close(alertsDone); ws.alerts.run(stop) }()
 	srv := &http.Server{Handler: ws.handler(), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-stop
+		ws.stopping.Store(true)
 		// Let the answer to the shutdown request go out.
 		time.Sleep(100 * time.Millisecond)
+		// The alert loop removes the file the alert window lives by.
+		select {
+		case <-alertsDone:
+		case <-time.After(alertStopWait):
+			ws.alerts.closeWindow()
+		}
 		_ = srv.Close()
 	}()
 	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {

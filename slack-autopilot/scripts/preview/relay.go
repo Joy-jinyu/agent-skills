@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -48,7 +49,26 @@ func runListenRelay(root string, args []string) int {
 	defer r.close()
 	rec := startRecorder(*homeFlag)
 	defer rec.stop()
+	// listen.sh stops the relay with SIGTERM. The main loop may be blocked on stdout then, so the messages still queued
+	// or still in the FIFO are stored from here.
 	lines := make(chan string)
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	go func() {
+		<-term
+		for end, open := time.After(relayDrain), true; open; {
+			select {
+			case line, ok := <-lines:
+				if open = ok; ok {
+					rec.add(line)
+				}
+			case <-end:
+				open = false
+			}
+		}
+		rec.stop()
+		os.Exit(0)
+	}()
 	go readLines(*from, lines, func(err error) { appendRelayLog(r.root, "read: "+err.Error()) })
 
 	ticker := time.NewTicker(*poll)
@@ -72,10 +92,11 @@ func runListenRelay(root string, args []string) int {
 				}
 				continue
 			}
+			// Stored first: a message the agent never gets because stdout is gone must still reach the web console.
+			rec.add(line)
 			if !r.write(line) {
 				return 1
 			}
-			rec.add(line)
 		case <-ticker.C:
 			if syscall.Kill(r.listener, 0) == syscall.ESRCH {
 				return 0
@@ -154,10 +175,15 @@ type recorder struct {
 	relay relay // its store and log only
 	lines chan string
 	done  chan struct{}
+
+	mu      sync.Mutex
+	stopped bool // lines is closed
 }
 
 const (
 	recorderQueue = 1000
+	// relayDrain is how long a stopped relay reads on when its FIFO does not end.
+	relayDrain = time.Second
 	// recorderDrain bounds how long the listener's exit waits for messages not stored yet.
 	recorderDrain = 6 * time.Second
 )
@@ -180,6 +206,11 @@ func startRecorder(root string) *recorder {
 }
 
 func (rec *recorder) add(line string) {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.stopped {
+		return
+	}
 	select {
 	case rec.lines <- line:
 	default:
@@ -188,7 +219,12 @@ func (rec *recorder) add(line string) {
 }
 
 func (rec *recorder) stop() {
-	close(rec.lines)
+	rec.mu.Lock()
+	if !rec.stopped {
+		rec.stopped = true
+		close(rec.lines)
+	}
+	rec.mu.Unlock()
 	select {
 	case <-rec.done:
 	case <-time.After(recorderDrain):

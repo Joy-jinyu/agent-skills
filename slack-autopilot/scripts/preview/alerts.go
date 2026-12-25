@@ -50,6 +50,18 @@ func defaultAlertSettings() alertSettings {
 		Days: []int{1, 2, 3, 4, 5}, From: "09:00", To: "20:00", ListenerDown: true}
 }
 
+// normalized writes the times as HH:MM, which open compares as text.
+func (a alertSettings) normalized() (alertSettings, error) {
+	for _, v := range []*string{&a.From, &a.To} {
+		t, err := time.Parse(clockLayout, *v)
+		if err != nil {
+			return a, fmt.Errorf("invalid time %q", *v)
+		}
+		*v = t.Format(clockLayout)
+	}
+	return a, nil
+}
+
 func (a alertSettings) validate() error {
 	if a.Style != alertStyleWindow && a.Style != alertStyleBanner {
 		return fmt.Errorf("unknown alert style %q", a.Style)
@@ -65,11 +77,6 @@ func (a alertSettings) validate() error {
 	for _, d := range a.Days {
 		if d < 1 || d > 7 {
 			return fmt.Errorf("invalid weekday %d", d)
-		}
-	}
-	for _, v := range []string{a.From, a.To} {
-		if _, err := time.Parse(clockLayout, v); err != nil {
-			return fmt.Errorf("invalid time %q", v)
 		}
 	}
 	if a.Scheduled && len(a.Days) == 0 {
@@ -117,6 +124,10 @@ func (s *Store) AlertSettings() (alertSettings, error) {
 }
 
 func (s *Store) SetAlertSettings(a alertSettings) error {
+	a, err := a.normalized()
+	if err != nil {
+		return err
+	}
 	if err := a.validate(); err != nil {
 		return err
 	}

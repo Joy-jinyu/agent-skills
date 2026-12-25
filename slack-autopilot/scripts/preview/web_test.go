@@ -146,7 +146,7 @@ func TestWebSendsOnlyWhatThePageShowed(t *testing.T) {
 	if raw, _ := os.ReadFile(log); strings.Contains(string(raw), "message send") {
 		t.Fatalf("posted a text the page never showed: %s", raw)
 	}
-	w.call("POST", "drafts/"+d.ID+"/send", map[string]string{"base": "rewritten by the agent"}, 200)
+	w.call("POST", "drafts/"+d.ID+"/send", map[string]string{"base": "rewritten by the agent", "channel": "D0000000001"}, 200)
 	raw, _ := os.ReadFile(log)
 	if got := strings.Count(string(raw), "message send D0000000001 rewritten by the agent"); got != 1 {
 		t.Fatalf("posted %d times: %s", got, raw)
@@ -440,7 +440,11 @@ func TestAlertWindow(t *testing.T) {
 		t.Fatalf("a window without messages: %s", got)
 	}
 	record(t, w.store, listenLine("REPLY_OK", "D0000000001", "U0000000001", "1.1", "", "first"))
-	if got := shown(); !strings.Contains(got, "first") || !strings.Contains(got, "Alice") {
+	got := shown()
+	for deadline := time.Now().Add(5 * time.Second); got == "" && time.Now().Before(deadline); got = shown() {
+		time.Sleep(20 * time.Millisecond) // the name is being looked up
+	}
+	if !strings.Contains(got, "first") || !strings.Contains(got, "Alice") {
 		t.Fatalf("window: %s", got)
 	}
 	record(t, w.store, listenLine("REPLY_OK", "D0000000001", "U0000000001", "1.2", "", "second"))

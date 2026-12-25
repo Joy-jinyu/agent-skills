@@ -51,10 +51,10 @@ final class BannerDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
         done = true
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        // Text goes in as arguments, never into the script, so quotes in names cannot inject AppleScript.
+        // Text goes in as arguments after --, never into the script: without --, a title that starts with -e would run.
         p.arguments = ["-e", "on run argv", "-e",
                        "display notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv)",
-                       "-e", "end run", title, args["subtitle"] ?? "", args["body"] ?? ""]
+                       "-e", "end run", "--", title, args["subtitle"] ?? "", args["body"] ?? ""]
         try? p.run()
         p.waitUntilExit()
         quit(p.terminationStatus == 0 ? 0 : 1)

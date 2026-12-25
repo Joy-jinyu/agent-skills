@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +31,14 @@ const (
 	alertWindowFile = "alert-window.json"
 	// notifierUnavailable is notifier.sh's exit code when the native app cannot run here.
 	notifierUnavailable = 1
+
+	// nameHold is how long new alerts wait for the names in them; after that they show IDs until the names arrive.
+	nameHold = 5 * time.Second
+	// nameRetry is when a name whose lookup failed is asked for again.
+	nameRetry = 5 * time.Minute
+	// maxBanners is how many banners go out at once; more messages than that become one summary.
+	maxBanners = 4
+	pruneEvery = time.Hour
 )
 
 // alertItem is one entry of the alert window; scripts/notifier/designs.swift reads this JSON.
@@ -71,8 +80,12 @@ type alerter struct {
 	open     bool   // an alert window is on screen
 	shown    []byte // its current file content
 	results  chan alertResult
-	lookedUp map[string]bool // users and channels already asked for in this run
-	downKey  string          // the outage being timed, and since when
+	askAfter map[string]time.Time      // when a user or channel without a name may be asked for again
+	names    chan map[string]time.Time // gets the running lookup's additions to askAfter; nil: none runs
+	held     time.Time                 // since when new alerts wait for names; zero: they do not (step resets it)
+	pruned   time.Time
+	failed   bool   // the last step failed, and lastErr says why
+	downKey  string // the outage being timed, and since when
 	downAt   time.Time
 	downDone string // the outage already dismissed
 
@@ -82,7 +95,7 @@ type alerter struct {
 }
 
 func newAlerter(store *Store, root, scripts string, links func(Message) (app, web string)) *alerter {
-	return &alerter{store: store, root: root, scripts: scripts, links: links, results: make(chan alertResult, 1), lookedUp: map[string]bool{}}
+	return &alerter{store: store, root: root, scripts: scripts, links: links, results: make(chan alertResult, 1), askAfter: map[string]time.Time{}}
 }
 
 // maxTestItems is how many sample messages there are: as many as the window shows at once.
@@ -124,7 +137,8 @@ func (a *alerter) clearTest() {
 func (a *alerter) run(stop <-chan struct{}) {
 	ticker := time.NewTicker(alertTick)
 	defer ticker.Stop()
-	defer os.Remove(filepath.Join(a.root, alertWindowFile))
+	defer a.closeWindow()
+	var zone systemZone
 	for {
 		select {
 		case <-stop:
@@ -132,11 +146,42 @@ func (a *alerter) run(stop <-chan struct{}) {
 		case res := <-a.results:
 			a.handle(res)
 		case <-ticker.C:
-			if err := a.step(time.Now()); err != nil {
+			err := a.step(zone.now())
+			if err != nil || a.failed {
 				a.setError(err)
 			}
+			a.failed = err != nil
 		}
 	}
+}
+
+// closeWindow removes the alert window's file, which closes the window.
+func (a *alerter) closeWindow() { _ = os.Remove(filepath.Join(a.root, alertWindowFile)) }
+
+// systemZone follows the Mac's time zone, which Go reads only once per process: working hours must move with the user.
+type systemZone struct {
+	name string
+	loc  *time.Location
+}
+
+func (z *systemZone) now() time.Time {
+	now := time.Now()
+	if _, fixed := os.LookupEnv("TZ"); fixed {
+		return now
+	}
+	target, err := os.Readlink("/etc/localtime")
+	_, name, ok := strings.Cut(target, "zoneinfo/")
+	if err != nil || !ok {
+		return now
+	}
+	if name != z.name || z.loc == nil {
+		loc, err := time.LoadLocation(name)
+		if err != nil {
+			return now
+		}
+		z.name, z.loc = name, loc
+	}
+	return now.In(z.loc)
 }
 
 func (a *alerter) step(now time.Time) error {
@@ -145,15 +190,25 @@ func (a *alerter) step(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if err := a.lookupNames(); err != nil {
-		return err
+	if now.Sub(a.pruned) >= pruneEvery {
+		if err := a.store.PruneMessages(now); err != nil {
+			return err
+		}
+		a.pruned = now
 	}
-	started, err := a.store.SettleAlerts(cfg, now)
+	wait, err := a.lookupNames(now)
 	if err != nil {
 		return err
 	}
-	if len(started) > 0 {
-		a.setError(nil)
+	if !wait {
+		a.held = time.Time{}
+		started, err := a.store.SettleAlerts(cfg, now)
+		if err != nil {
+			return err
+		}
+		if len(started) > 0 {
+			a.setError(nil)
+		}
 	}
 	outage := a.outage(cfg, now)
 	if cfg.Style == alertStyleWindow {
@@ -170,49 +225,97 @@ func (a *alerter) step(now time.Time) error {
 	return a.banners(outage, now)
 }
 
-// lookupNames fills the name caches for unread messages, asking Slack once per unknown user and channel list.
-func (a *alerter) lookupNames() error {
-	msgs, err := a.store.unreadWithAlert(alertUndecided)
-	if err != nil || len(msgs) == 0 {
-		return err
+// lookupNames has the names missing from unread messages looked up in the background, so a slow Slack never holds the
+// alert loop. wait asks the caller to leave new messages undecided for now, at most nameHold.
+func (a *alerter) lookupNames(now time.Time) (wait bool, err error) {
+	select {
+	case failed := <-a.names:
+		maps.Copy(a.askAfter, failed)
+		a.names = nil
+	default:
+	}
+	if a.names == nil {
+		users, channels, err := a.missingNames(now)
+		if err != nil || len(users)+len(channels) == 0 {
+			return false, err
+		}
+		names := make(chan map[string]time.Time, 1)
+		a.names = names
+		if a.held.IsZero() {
+			a.held = now
+		}
+		go func() { names <- fetchNames(a.store, users, channels) }()
+	}
+	return now.Sub(a.held) < nameHold, nil
+}
+
+// missingNames lists the users and channels of unread messages that have no name yet and may be asked for now.
+func (a *alerter) missingNames(now time.Time) (users, channels []string, err error) {
+	msgs, err := a.store.ListMessages()
+	if err != nil {
+		return nil, nil, err
 	}
 	known, err := a.store.UserNames()
 	if err != nil {
-		return err
+		return nil, nil, err
+	}
+	due := func(list []string, id string) bool {
+		return id != "" && !slices.Contains(list, id) && !now.Before(a.askAfter[id])
 	}
 	for _, m := range msgs {
+		if m.Read {
+			continue
+		}
 		ids := []string{m.User}
 		for _, match := range reMentionedID.FindAllStringSubmatch(m.Text, -1) {
 			ids = append(ids, match[1])
 		}
 		for _, id := range ids {
-			if id == "" || known[id] != "" || a.lookedUp[id] {
-				continue
-			}
-			a.lookedUp[id] = true
-			// An unknown name is no reason to hold the alert back: the ID is shown instead.
-			if name, err := lookupUserName(id); err == nil {
-				if err := a.store.SetUserName(id, name); err != nil {
-					return err
-				}
+			if known[id] == "" && due(users, id) {
+				users = append(users, id)
 			}
 		}
-		if m.ChannelName == "" && namedChannel(m.Channel) && !a.lookedUp[m.Channel] {
-			a.lookedUp[m.Channel] = true
-			if names, err := listChannelNames(); err == nil {
-				if err := a.store.SetChannelNames(names); err != nil {
-					return err
-				}
+		if m.ChannelName == "" && namedChannel(m.Channel) && due(channels, m.Channel) {
+			channels = append(channels, m.Channel)
+		}
+	}
+	return users, channels, nil
+}
+
+// fetchNames asks Slack for the names and stores them. It returns the IDs that have none and when to ask again.
+func fetchNames(store *Store, users, channels []string) map[string]time.Time {
+	failed := map[string]time.Time{}
+	for _, id := range users {
+		name, err := lookupUserName(id)
+		if err == nil {
+			err = store.SetUserName(id, name)
+		}
+		if err != nil || name == "" {
+			failed[id] = time.Now().Add(nameRetry)
+		}
+	}
+	if len(channels) > 0 {
+		names, err := listChannelNames()
+		if err == nil {
+			err = store.SetChannelNames(names)
+		}
+		for _, id := range channels {
+			if err != nil || names[id] == "" {
+				failed[id] = time.Now().Add(nameRetry)
 			}
 		}
 	}
-	return nil
+	return failed
 }
 
 // outage returns the alert for a listener that went down without a deliberate stop (`listen checked --clear`).
 func (a *alerter) outage(cfg alertSettings, now time.Time) *alertItem {
+	if !cfg.Enabled || !cfg.ListenerDown {
+		a.downKey = ""
+		return nil
+	}
 	st, err := a.store.ListenStatus()
-	if err != nil || !cfg.Enabled || !cfg.ListenerDown || st.LastChecked == "" ||
+	if err != nil || st.LastChecked == "" ||
 		st.EffectiveState == listenConnected || st.EffectiveState == listenUnknown {
 		a.downKey = ""
 		if st.EffectiveState == listenConnected {
@@ -246,7 +349,7 @@ func slackClock(ts string, now time.Time) string {
 	if err != nil {
 		return ""
 	}
-	return clockText(time.Unix(int64(sec), 0), now, false)
+	return clockText(time.Unix(int64(sec), 0).In(now.Location()), now, false)
 }
 
 func (a *alerter) items(outage *alertItem, now time.Time) ([]alertItem, error) {
@@ -370,6 +473,31 @@ func (a *alerter) banners(outage *alertItem, now time.Time) error {
 		return err
 	}
 	slices.Reverse(items)
+	if len(items) > maxBanners {
+		var who []string
+		for _, it := range items {
+			if it.ID != alertItemListener && !slices.Contains(who, it.Who) {
+				who = append(who, it.Who)
+			}
+		}
+		n := len(items)
+		if outage != nil {
+			n--
+		}
+		if err := showBanner(a.scripts, a.root, alertItem{ID: "summary", Who: T("web.alert.titleN", n), Text: strings.Join(who, ", ")}); err != nil {
+			a.handle(alertResult{err: err})
+			return nil
+		}
+		for _, it := range items {
+			if it.ID == alertItemListener {
+				continue
+			}
+			if err := a.shownAsBanner(it.ID); err != nil {
+				return err
+			}
+		}
+		items = slices.DeleteFunc(items, func(it alertItem) bool { return it.ID != alertItemListener })
+	}
 	for _, it := range items {
 		if err := showBanner(a.scripts, a.root, it); err != nil {
 			a.handle(alertResult{err: err})
@@ -419,9 +547,9 @@ func showAlertWindow(scripts, path string, w alertWindow, handled func(ids []str
 		ids = append(ids, it.ID)
 		lines = append(lines, joinMeta(it.Who, it.Place)+"\n"+it.Text)
 	}
-	// Texts go in as arguments, never into the script, so they cannot inject AppleScript.
+	// Texts go in as arguments after --, never into the script, so they cannot inject AppleScript.
 	if err := exec.Command("osascript", "-e", "on run argv",
-		"-e", "display alert (item 1 of argv) message (item 2 of argv) as critical buttons {item 3 of argv}", "-e", "end run",
+		"-e", "display alert (item 1 of argv) message (item 2 of argv) as critical buttons {item 3 of argv}", "-e", "end run", "--",
 		w.Title, strings.Join(lines, "\n\n"), w.Read).Run(); err != nil {
 		return fmt.Errorf("osascript alert: %w", err)
 	}
@@ -443,8 +571,9 @@ func showBanner(scripts, root string, it alertItem) error {
 			return nil
 		}
 	}
+	// Without --, osascript would run a sender's name that starts with -e as a script.
 	if err := exec.Command("osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
-		"-e", "end run", joinMeta(it.Who, it.Place), text).Run(); err != nil {
+		"-e", "end run", "--", joinMeta(it.Who, it.Place), text).Run(); err != nil {
 		return fmt.Errorf("osascript notification: %w", err)
 	}
 	return nil

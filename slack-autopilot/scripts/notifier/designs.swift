@@ -194,7 +194,7 @@ struct AlertView: View {
                                 openIcon(i, Flat(fill: k.sub, ink: k.accent, height: 34, radius: 9, pad: 0, size: 13))
                             }
                         }
-                        if let hidden { words(hidden, 13, k.dim) }
+                        if let hidden = hidden { words(hidden, 13, k.dim) }
                     }
                 }
             }.padding(.init(top: 22, leading: 22, bottom: 20, trailing: 24))
@@ -232,7 +232,7 @@ struct AlertView: View {
                         }.padding(.horizontal, 14).padding(.vertical, 10)
                             .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(k.sub).allowsHitTesting(false))
                     }
-                    if let hidden { words(hidden, 13, k.dim).padding(.top, 3) }
+                    if let hidden = hidden { words(hidden, 13, k.dim).padding(.top, 3) }
                 }.padding(.init(top: 18, leading: 0, bottom: 20, trailing: 0))
             }
             VStack(spacing: 9) {
@@ -294,7 +294,7 @@ struct AlertView: View {
                 }
             }.padding(.init(top: 22, leading: 20, bottom: 20, trailing: 20))
             HStack(spacing: 10) {
-                if let hidden { words(hidden, 14, k.dim) }
+                if let hidden = hidden { words(hidden, 14, k.dim) }
                 Spacer()
                 Button(content.read, action: acknowledge).buttonStyle(Flat(fill: .clear, ink: k.fg, height: 42, radius: 9, edge: k.line))
                 if let i = only { openButton(i, Flat(fill: color("#007a5a"), ink: .white, height: 42, radius: 9)) }
@@ -321,7 +321,7 @@ struct AlertView: View {
                             openIcon(i, Flat(fill: Color.white.opacity(0.16), ink: .white, height: 40, radius: 12, pad: 0, size: 14))
                         }
                     }
-                    if let hidden { words(hidden, 14, lilac) }
+                    if let hidden = hidden { words(hidden, 14, lilac) }
                 }.padding(.bottom, 26)
             }
             HStack(spacing: 10) {
@@ -351,7 +351,7 @@ struct AlertView: View {
             }
             if only == nil {
                 HStack(spacing: 14) {
-                    if let hidden { words(hidden, 14, k.fg) }
+                    if let hidden = hidden { words(hidden, 14, k.fg) }
                     Button(content.readAll, action: acknowledge).buttonStyle(Flat(fill: k.fg, ink: k.sheet, height: 36, radius: 18, pad: 18, size: 14))
                 }.padding(.leading, hidden == nil ? 0 : 16).background(Capsule().fill(k.sheet).opacity(hidden == nil ? 0 : 1))
             }

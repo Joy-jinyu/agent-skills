@@ -35,11 +35,13 @@ final class WindowDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refresh() {
-        // A missing file means the server that asked for this window is gone.
+        // The server that asked for this window is gone when the file is missing, or when it was killed and this process
+        // has a new parent.
+        if getppid() == 1 { exit(0) }
         guard let data = FileManager.default.contents(atPath: file) else { exit(0) }
         if data == raw { return }
         guard let next = try? JSONDecoder().decode(AlertContent.self, from: data) else {
-            if content == nil { exit(1) }
+            if content == nil { exit(3) }
             return
         }
         raw = data
@@ -47,6 +49,8 @@ final class WindowDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func show(_ next: AlertContent) {
+        // Gone from the file: the server has dealt with it, and may use the id again (the next outage, the next test).
+        handled.formIntersection(next.items.map(\.id))
         let left = next.items.filter { !handled.contains($0.id) }
         if left.isEmpty { exit(0) }
         let known = Set(content?.items.map(\.id) ?? [])
@@ -111,7 +115,7 @@ final class WindowDelegate: NSObject, NSApplicationDelegate {
         print(items.map(\.id).joined(separator: " "))
         fflush(stdout)
         handled.formUnion(items.map(\.id))
-        if let content { show(content) }
+        if let content = content { show(content) }
     }
 }
 

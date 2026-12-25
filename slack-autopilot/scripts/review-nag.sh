@@ -152,7 +152,7 @@ notify() {
   else
     # The message and title are arguments, never part of the script, so quotes in names cannot inject AppleScript.
     title="$(nag_text title 2>/dev/null)" && [ -n "$title" ] || title="Slack draft console"
-    osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title (item 2 of argv)' -e 'end run' "$msg" "$title" 2>/dev/null &&
+    osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title (item 2 of argv)' -e 'end run' -- "$msg" "$title" 2>/dev/null &&
       echo "$(date +%T) notified via osascript: $msg" ||
       echo "$(date +%T) could not notify (needs a tmux client or macOS): $msg"
   fi

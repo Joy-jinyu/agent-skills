@@ -116,6 +116,11 @@ func (s *Store) RecordListenLine(line string, now time.Time) error {
 	`, kind, e.Channel, e.User, e.TS, thread, e.Text, now.UTC().Format(autoSendLayout)); err != nil {
 		return err
 	}
+	return s.PruneMessages(now)
+}
+
+// PruneMessages deletes the messages older than messageKeepFor.
+func (s *Store) PruneMessages(now time.Time) error {
 	_, err := s.db.Exec(`DELETE FROM messages WHERE received_at < ?`, now.Add(-messageKeepFor).UTC().Format(autoSendLayout))
 	return err
 }
@@ -152,9 +157,11 @@ func (s *Store) queryMessages(rest string, args ...any) ([]Message, error) {
 	return out, rows.Err()
 }
 
-// ListMessages returns the newest messages first.
+// ListMessages returns the newest messages first: messageListMax of them, plus every older one that is still unread, so
+// the list never lacks a message the unread count holds.
 func (s *Store) ListMessages() ([]Message, error) {
-	return s.queryMessages(`ORDER BY m.ts DESC, m.id DESC LIMIT ?`, messageListMax)
+	return s.queryMessages(`WHERE m.read_at = '' OR m.id IN (SELECT id FROM messages ORDER BY ts DESC, id DESC LIMIT ?)
+		ORDER BY m.ts DESC, m.id DESC`, messageListMax)
 }
 
 func (s *Store) UnreadMessages() (int, error) {

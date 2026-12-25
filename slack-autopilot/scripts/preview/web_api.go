@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -74,6 +77,10 @@ type webState struct {
 
 func (ws *webServer) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, _ *http.Request) {
+		if ws.stopping.Load() {
+			http.Error(w, "stopping", http.StatusServiceUnavailable)
+			return
+		}
 		writeJSON(w, webPing{PID: os.Getpid(), Build: ws.info.Build})
 	})
 	mux.HandleFunc("POST /api/code", func(w http.ResponseWriter, _ *http.Request) {
@@ -242,6 +249,9 @@ func (ws *webServer) handleEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d, err := ws.store.GetDraft(r.PathValue("id"))
+	if errors.Is(err, sql.ErrNoRows) {
+		err = errors.New(T("web.gone"))
+	}
 	if err == nil && strings.TrimSpace(in.Body) == "" {
 		err = errors.New(T("web.err.empty"))
 	}
@@ -258,8 +268,10 @@ func (ws *webServer) handleEdit(w http.ResponseWriter, r *http.Request) {
 
 func (ws *webServer) handleDraftAction(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Base string `json:"base"`
-		Note string `json:"note"`
+		Base     string `json:"base"`
+		Channel  string `json:"channel"`
+		ThreadTS string `json:"thread_ts"`
+		Note     string `json:"note"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -268,7 +280,7 @@ func (ws *webServer) handleDraftAction(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch action := r.PathValue("action"); action {
 	case "send":
-		_, err = ws.store.SendDraftShowing(id, in.Base)
+		_, err = ws.store.SendDraftShowing(id, shownDraft{in.Base, in.Channel, in.ThreadTS})
 	case "hold":
 		var found bool
 		if found, _, err = ws.store.CancelAutoSend(id); err == nil && !found {
@@ -299,17 +311,17 @@ func (ws *webServer) handleDraftAction(w http.ResponseWriter, r *http.Request) {
 // handleSettings changes the settings present in the body and answers with all of them.
 func (ws *webServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Language        *string        `json:"language"`
-		AutoOpen        *bool          `json:"auto_open"`
-		NotifyEnabled   *bool          `json:"notify_enabled"`
-		NotifyInterval  *int           `json:"notify_interval"`
-		AutosendEnabled *bool          `json:"autosend_enabled"`
-		AutosendDelay   *int           `json:"autosend_delay"`
-		Theme           *string        `json:"theme"`
-		GroupMode       *string        `json:"group_mode"`
-		Alerts          *alertSettings `json:"alerts"`
-		Appearance      *string        `json:"appearance"`
-		Accent          *string        `json:"accent"`
+		Language        *string         `json:"language"`
+		AutoOpen        *bool           `json:"auto_open"`
+		NotifyEnabled   *bool           `json:"notify_enabled"`
+		NotifyInterval  *int            `json:"notify_interval"`
+		AutosendEnabled *bool           `json:"autosend_enabled"`
+		AutosendDelay   *int            `json:"autosend_delay"`
+		Theme           *string         `json:"theme"`
+		GroupMode       *string         `json:"group_mode"`
+		Alerts          json.RawMessage `json:"alerts"` // the alertSettings fields to change
+		Appearance      *string         `json:"appearance"`
+		Accent          *string         `json:"accent"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -350,9 +362,48 @@ func (ws *webServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 	})
 	set(in.Appearance != nil, func() error { return s.SetWebAppearance(*in.Appearance) })
 	set(in.Accent != nil, func() error { return s.SetWebAccent(*in.Accent) })
-	set(in.Alerts != nil, func() error { return s.SetAlertSettings(*in.Alerts) })
+	set(in.Alerts != nil, func() error { return ws.patchAlerts(in.Alerts) })
 	_ = applyStoredLanguage(s)
 	ws.answer(w, map[string]string{"note": changes.note(mustDelay(s))}, err)
+}
+
+// patchAlerts changes only the alert settings present in patch, so two quick changes never undo each other.
+func (ws *webServer) patchAlerts(patch json.RawMessage) error {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	a, err := ws.store.AlertSettings()
+	if err != nil {
+		return err
+	}
+	saved, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	// Merged as raw fields: decoding a list into the saved one would keep parts of its old entries.
+	fields := map[string]json.RawMessage{}
+	for _, raw := range [][]byte{saved, patch} {
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return err
+		}
+	}
+	merged, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	a = alertSettings{}
+	dec := json.NewDecoder(bytes.NewReader(merged))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&a); err != nil {
+		return err
+	}
+	// The page reads both as lists.
+	if a.People == nil {
+		a.People = []alertPerson{}
+	}
+	if a.Days == nil {
+		a.Days = []int{}
+	}
+	return ws.store.SetAlertSettings(a)
 }
 
 func (ws *webServer) handleRules(w http.ResponseWriter, r *http.Request) {
@@ -558,17 +609,33 @@ func (ws *webServer) handleSaveLocalRules(w http.ResponseWriter, r *http.Request
 	if !readJSON(w, r, &in) {
 		return
 	}
+	ws.answer(w, struct{}{}, ws.saveLocalRules(in.Text, in.Base))
+}
+
+func (ws *webServer) saveLocalRules(text, base string) error {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
 	cur, err := ws.readLocalRules()
-	if err == nil && cur.Text != in.Base {
-		err = errChangedMeanwhile
+	if err != nil {
+		return err
 	}
-	if err == nil {
-		// A local.md kept elsewhere and linked here stays a link.
-		path := cur.Path
-		if target, lerr := filepath.EvalSymlinks(path); lerr == nil {
-			path = target
-		}
-		err = writeFileAtomic(path, []byte(in.Text))
+	if cur.Text != base {
+		return errChangedMeanwhile
 	}
-	ws.answer(w, struct{}{}, err)
+	if _, err := os.Lstat(cur.Path); errors.Is(err, os.ErrNotExist) {
+		return writeFileAtomic(cur.Path, []byte(text))
+	}
+	// A local.md kept elsewhere and linked here stays a link, a broken one included, and keeps its permissions.
+	path, err := filepath.EvalSymlinks(cur.Path)
+	if err != nil {
+		return err
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(path, []byte(text)); err != nil {
+		return err
+	}
+	return os.Chmod(path, fi.Mode().Perm())
 }

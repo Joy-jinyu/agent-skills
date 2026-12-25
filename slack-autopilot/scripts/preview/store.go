@@ -93,10 +93,13 @@ type Store struct {
 }
 
 func openStore(root string) (*Store, error) {
-	if err := os.MkdirAll(root, 0o755); err != nil {
+	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, fmt.Errorf("create root dir %s: %w", root, err)
 	}
 	dbPath := filepath.Join(root, "autopilot.db")
+	if err := makeDBPrivate(dbPath); err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
@@ -123,6 +126,37 @@ func openStore(root string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// makeDBPrivate keeps other users of this machine out of the database, which holds private messages: it creates the file
+// for its owner only and tightens files an earlier version left readable. SQLite gives new -wal and -shm files the
+// database's own mode. An existing database is never opened here: closing it would drop the locks SQLite holds on it
+// through this process's other connections, and another process would then delete the WAL they still write to.
+func makeDBPrivate(dbPath string) error {
+	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err == nil {
+		err = f.Close()
+	}
+	if err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("open sqlite %s: %w", dbPath, err)
+	}
+	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		fi, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode().Perm()&0o077 == 0 {
+			continue
+		}
+		// Another process may delete the -wal and -shm files at any moment.
+		if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("make %s private: %w", path, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -832,11 +866,18 @@ func (s *Store) MarkSent(id, token, sentTS string) error {
 
 func (s *Store) SendDraft(id string) (Draft, error) { return s.sendDraft(id, nil) }
 
-// SendDraftShowing sends the draft only if its body is still shown, the text the user approved; otherwise it fails
-// with errChangedMeanwhile and nothing is posted.
-func (s *Store) SendDraftShowing(id, shown string) (Draft, error) { return s.sendDraft(id, &shown) }
+// shownDraft is what the user approved: the text and where it goes.
+type shownDraft struct {
+	Body, Channel, ThreadTS string
+}
 
-func (s *Store) sendDraft(id string, shown *string) (Draft, error) {
+// SendDraftShowing sends the draft only if it is still what shown says; otherwise it fails with errChangedMeanwhile
+// and nothing is posted.
+func (s *Store) SendDraftShowing(id string, shown shownDraft) (Draft, error) {
+	return s.sendDraft(id, &shown)
+}
+
+func (s *Store) sendDraft(id string, shown *shownDraft) (Draft, error) {
 	if id == "" {
 		var err error
 		id, err = s.GetCurrentID()
@@ -870,7 +911,7 @@ func (s *Store) sendDraft(id string, shown *string) (Draft, error) {
 		return Draft{}, s.releaseFailedSend(id, token, err)
 	}
 	// A claimed draft cannot be edited any more, so this check holds until it is posted.
-	if shown != nil && d.Body != *shown {
+	if shown != nil && *shown != (shownDraft{d.Body, d.Meta.Channel, d.Meta.ThreadTS}) {
 		return Draft{}, s.releaseFailedSend(id, token, errChangedMeanwhile)
 	}
 	return s.postClaimed(d, token)
