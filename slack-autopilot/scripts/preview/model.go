@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"time"
 
@@ -607,12 +606,7 @@ func (m *model) applyEditedTempFile(msg execFinishedMsg) (keep bool) {
 // text becomes its own pending draft for the same conversation, next to the newer one (nothing is superseded) and
 // with auto-send held, since the user was still working on it.
 func (m *model) saveEditAsNewDraft(edited Draft, tempFile string) (keep bool) {
-	d, err := m.store.AddDraft(Draft{
-		Topic: edited.Topic, Context: edited.Context, Evidence: edited.Evidence, Question: edited.Question,
-		Body: edited.Body, Meta: DraftMeta{To: edited.Meta.To, Channel: edited.Meta.Channel, ThreadTS: edited.Meta.ThreadTS,
-			Source: edited.Meta.Source, RecipientUser: edited.Meta.RecipientUser},
-		AutoSendCancelled: true,
-	})
+	d, err := m.store.AddEditedCopy(edited)
 	if err != nil {
 		m.status = "✕ " + T("status.editKept", T("status.notSaved", err), tempFile)
 		return true
@@ -1110,12 +1104,7 @@ func sendDraftCmd(store *Store, d Draft) tea.Cmd {
 
 func openURLCmd(url string) tea.Cmd {
 	return func() tea.Msg {
-		opener := "open"
-		if runtime.GOOS == "linux" {
-			opener = "xdg-open"
-		}
-		err := exec.Command(opener, url).Run()
-		return openURLResultMsg{err: err}
+		return openURLResultMsg{err: openURL(url)}
 	}
 }
 

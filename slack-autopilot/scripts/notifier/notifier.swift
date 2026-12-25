@@ -5,7 +5,7 @@ import UserNotifications
 //   notifier --title T [--subtitle S] [--body B] [--group G] [--on-click CMD]
 // A click relaunches the app, which runs CMD with /bin/sh and quits. When notifications are not allowed for the app,
 // the same text goes out through osascript instead, so an alert is never lost (it then shows Script Editor's icon).
-final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+final class BannerDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private var args: [String: String] = [:]
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -82,9 +82,3 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
         NSApp.terminate(nil)
     }
 }
-
-let app = NSApplication.shared
-let delegate = Delegate()
-app.delegate = delegate
-app.setActivationPolicy(.accessory)
-app.run()

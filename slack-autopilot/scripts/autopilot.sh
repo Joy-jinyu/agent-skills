@@ -32,7 +32,7 @@ done
 needs_build() {
   [[ $force_build -eq 1 || ! -x "$bin" ]] && return 0
   local f
-  for f in "$src_dir"/*.go "$src_dir/go.mod" "$src_dir/go.sum"; do
+  for f in "$src_dir"/*.go "$src_dir"/web/* "$src_dir/go.mod" "$src_dir/go.sum"; do
     [[ -e "$f" && "$f" -nt "$bin" ]] && return 0
   done
   return 1
@@ -52,6 +52,8 @@ if needs_build; then
   trap - EXIT
 fi
 
+# The web console runs notifier.sh from here.
+export SLACK_AUTOPILOT_SCRIPTS_DIR="$scripts_dir"
 if [[ ${#args[@]} -gt 0 ]]; then
   exec "$bin" "${args[@]}"
 else

@@ -50,6 +50,8 @@ func runCLI(root string, args []string) int {
 		return runTaskCLI(root, args[1:])
 	case "wake":
 		return runWakeCLI(root, args[1:])
+	case "web":
+		return runWebCLI(root, args[1:])
 	case "-h", "--help", "help":
 		printRootUsage()
 		return 0
@@ -74,6 +76,11 @@ func printRootUsage() {
 
 Commands:
   preview               Open the draft review TUI (default)
+  web start [--no-open] Run the web console in the background and open it in the browser (unless its setting is off)
+  web open [drafts|messages|settings]
+                        Open the web console, starting it if needed
+  web status|stop       Show whether it runs and its address (--json) / stop it
+  web click-command     Print the command a clicked draft notification runs (for review-nag.sh)
   draft add             Add a pending draft to SQLite (--no-autosend: never auto-send it); it supersedes the other
                         pending drafts of its conversation (same thread, or a 1:1 DM's top level), unless --keep-others
   draft list            List drafts (--status pending|sent|skipped|all)

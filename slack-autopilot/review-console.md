@@ -21,6 +21,8 @@ The preview panel (`scripts/preview.sh` → `autopilot.sh preview`) can be open 
 - When the user says "send this" or "change this" without a number, "this" is the ID returned by `autopilot.sh draft current` (read the full text and context with `autopilot.sh draft show`).
 - The user may have edited, sent, or skipped a draft in the panel. Before acting, run `autopilot.sh draft show <id>` again; if it is no longer `pending`, say it was already handled and do not send it again.
 
+The web console (`autopilot.sh web open`) works on the same drafts and settings, so everything above holds for it too: the user may have edited, sent, or skipped a draft there. It refuses to send a reply that was rewritten after the page showed it.
+
 ## What the user can say
 
 | User says | You do |

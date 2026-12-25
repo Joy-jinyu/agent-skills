@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Native macOS notifications under the skill's own name and icon (the reply arrow with the amber check).
 #   notifier.sh send <title> <subtitle> <body> <group> [<on-click command>]
+#   notifier.sh window <json file>   an alert window that stays until it is dismissed; prints the ids it
+#                                    showed, or nothing when the file's list became empty (see window.swift)
+#   notifier.sh status | request     the app's notification permission as JSON; request asks the user for it first
+#   notifier.sh settings             opens the app's page in System Settings > Notifications
 #   notifier.sh build
 # Exit 0 means the notification was handed to the app; 1 means it is unavailable here (not macOS, no swiftc, or the
 # build failed), so the caller falls back to its terminal or osascript notification.
@@ -52,7 +56,7 @@ build() {
   out="$tmp/SlackReview.app/Contents"
   mkdir -p "$out/MacOS" "$out/Resources" "$tmp/icon.iconset" || { rm -rf "$tmp"; return 1; }
   if ! { swiftc -O "$src/icon.swift" -o "$tmp/icon" && "$tmp/icon" "$tmp/icon.png" \
-    && swiftc -O "$src/notifier.swift" -o "$out/MacOS/notifier"; } >"$tmp/build.log" 2>&1; then
+    && swiftc -O "$src/notifier.swift" "$src/window.swift" "$src/main.swift" -o "$out/MacOS/notifier"; } >"$tmp/build.log" 2>&1; then
     echo "notifier build failed:" >&2; tail -5 "$tmp/build.log" >&2; rm -rf "$tmp"; return 1
   fi
   for s in 16 32 128 256 512; do
@@ -114,8 +118,21 @@ case "${1:-}" in
     [ -n "$5" ] && args+=(--on-click "$5")
     open -g -n "$app" --args "${args[@]}"
     ;;
+  window)
+    [ $# -eq 2 ] || { echo "usage: notifier.sh window <json file>" >&2; exit 2; }
+    ensure_built || exit 1
+    # Run directly, not through open, so the answer comes back on stdout.
+    "$app/Contents/MacOS/notifier" --window "$2" || exit 3
+    ;;
+  status | request)
+    ensure_built || exit 1
+    "$app/Contents/MacOS/notifier" --permission "$1" || exit 3
+    ;;
+  settings)
+    open "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=$bundle_id"
+    ;;
   *)
-    echo "usage: notifier.sh send <title> <subtitle> <body> <group> [<on-click command>] | build" >&2
+    echo "usage: notifier.sh send <title> <subtitle> <body> <group> [<on-click command>] | window <json file> | status | request | settings | build" >&2
     exit 2
     ;;
 esac
