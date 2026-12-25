@@ -123,6 +123,7 @@ class SignedOut extends Error {}
 class Changed extends Error {}
 class NoAnswer extends Error {}
 let signInCommand = "";
+let leaving = false; // a change that takes an unsaved edit away is under way
 
 async function api(method, path, body) {
   const res = await fetch("/api/" + path, {
@@ -132,7 +133,7 @@ async function api(method, path, body) {
   }).catch(() => { throw new NoAnswer(t("web.err.noAnswer")); });
   // The console no longer has this address: its name was changed in another tab.
   // Text being typed stays on screen.
-  const typing = dirty() || rulesText !== null;
+  const typing = dirty() || rulesText !== null || leaving;
   if (res.status === 403 && !typing) throw new SignedOut();
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
@@ -176,8 +177,10 @@ const saveAlerts = (patch) => {
 // actLeavingEdit is act for a change that takes the draft being edited away; the edit comes back when it fails.
 async function actLeavingEdit(method, path) {
   const before = { edit, shown };
+  leaving = dirty();
   edit = NO_EDIT;
   const out = await act(method, path);
+  leaving = false;
   if (!out && !dirty()) {
     ({ edit, shown } = before);
     drawn.delete(parts?.detail);
@@ -245,6 +248,8 @@ function applyLook(look) {
 // button is still down, so it waits. A press counts only briefly: a menu or a drag may never report its end.
 const PRESS_MS = 600;
 let composing = null, pressedUntil = 0;
+// A held Enter would press the button again, or the one that took its place.
+addEventListener("keydown", (e) => { if (e.repeat && e.key === "Enter" && e.target.matches?.("button")) e.preventDefault(); }, true);
 addEventListener("compositionstart", (e) => { composing = e.target; });
 // Later, because some browsers report the composed text only after this event.
 addEventListener("compositionend", () => { composing = null; setTimeout(render); });
@@ -303,10 +308,10 @@ function drawNotice() {
   if (state.alert_error) return h("div", { class: "notice", role: "alert" }, h("p", {}, t("web.alertFailed") + ": " + state.alert_error));
   const l = state.listener;
   // Where the side bar has no room for these words (app.css).
-  const stopped = l.state !== "connected" ? [t("settings.listener"), l.label, t("web.startHint")] : state.nag_running ? null : [t("web.nagStopped")];
+  const stopped = l.grace ? null : l.state !== "connected" ? [t("settings.listener"), l.label, t("web.startHint")] : state.nag_running ? null : [t("web.nagStopped")];
   return [
     stopped && h("div", { class: "notice narrow" }, h("p", {}, stopped.join(" · "))),
-    ui.view === "messages" && !state.settings.alerts.enabled && h("div", { class: "notice" }, h("p", {}, t("web.alertsOff")), h("button", { class: "btn push", type: "button", onclick: () => { ui.section = "alerts"; go("settings"); } }, t("web.alertsSetUp"))),
+    ui.view === "messages" && !state.settings.alerts.enabled && h("div", { class: "notice" }, h("p", {}, t("web.alertsOff")), h("button", { class: "btn push", type: "button", "data-focus": "alerts-setup", onclick: () => { ui.section = "alerts"; go("settings"); } }, t("web.alertsSetUp"))),
   ];
 }
 
@@ -482,8 +487,8 @@ function drawDraft(d, moved) {
       busy = false;
       drawn.delete(parts?.detail);
       render();
-      // The button that was pressed lost the focus while it was off.
-      if (inside && document.activeElement === document.body) detail.querySelector("textarea")?.focus({ preventScroll: true });
+      // The button that was pressed lost the focus while it was off. It goes to nothing a second Enter could press.
+      if (inside && document.activeElement === document.body) { detail.tabIndex = -1; detail.focus({ preventScroll: true }); }
     }
   }
   // store saves the edit and returns the saved text and the draft's id (a new one when a newer draft replaced this one
@@ -587,20 +592,29 @@ function conversations(list) {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).unshift(m);
   }
-  return [...groups.values()];
+  return [...groups];
 }
 
 function renderMessages() {
   const list = state.messages.filter((m) => ui.messages === "all" || !m.read);
-  const at = [...parts.page.querySelectorAll(".thread")].findIndex((el) => el.contains(document.activeElement));
   region(parts.page, [ui.messages, list, state.unread, state.settings.language], () => {
     const tab = (id, label, n) => h("button", { type: "button", "data-focus": "msg-" + id, "aria-pressed": String(ui.messages === id), onclick: () => { ui.messages = id; render(); } }, label, n > 0 && h("span", { class: "pill" }, n));
-    const mark = (ids, read) => act("POST", "messages/read", { ids, read });
-    const remove = (ids) => act("DELETE", "messages", { ids });
+    // change goes on at the conversation that takes the place of one it took away: at the row itself, so a second Enter
+    // presses nothing.
+    const change = async (...request) => {
+      const rows = [...parts.page.querySelectorAll(".thread")], at = rows.findIndex((el) => el.contains(document.activeElement));
+      const near = at < 0 ? [] : [...rows.slice(at), ...rows.slice(0, at).reverse()].map((el) => el.dataset.key);
+      await act(...request);
+      if (![document.body, parts?.page].includes(document.activeElement)) return;
+      const left = new Map([...(parts?.page?.querySelectorAll(".thread") ?? [])].map((el) => [el.dataset.key, el]));
+      left.get(near.find((key) => left.has(key)))?.focus();
+    };
+    const mark = (ids, read) => change("POST", "messages/read", { ids, read });
+    const remove = (ids) => change("DELETE", "messages", { ids });
     const bin = (ids, label) => h("button", { type: "button", class: "btn quiet icon", "aria-label": label, title: label, onclick: () => remove(ids) }, icon("trash"));
-    const thread = (msgs) => {
+    const thread = ([key, msgs]) => {
       const last = msgs.at(-1), unread = msgs.filter((m) => !m.read), name = last.user_name || last.user;
-      return h("li", { class: "thread" }, avatar(name), h("div", {},
+      return h("li", { class: "thread", tabIndex: -1, "data-key": key }, avatar(name), h("div", {},
         h("div", { class: "thread-top" }, h("b", { class: "clip", title: name }, name), h("span", { class: "muted small clip", title: last.place }, last.place),
           h("div", { class: "inline push" }, last.link && h("a", { class: "btn quiet", href: last.link, target: "_blank", rel: "noreferrer noopener", title: t("web.openSlack"), "aria-label": t("web.openSlack") }, icon("out"), h("span", {}, t("web.openSlack"))),
           h("button", { type: "button", class: "btn quiet", "data-focus": "mark-" + msgs[0].id, onclick: () => mark((unread.length ? unread : [last]).map((m) => m.id), unread.length > 0) }, unread.length > 0 && icon("check"), t(unread.length ? "web.markRead" : "web.markUnread")),
@@ -616,9 +630,6 @@ function renderMessages() {
         : h("ul", {}, conversations(list).map(thread)),
     ];
   });
-  // The button that had the focus went with its message: go on at the message now in its place.
-  const threads = parts.page.querySelectorAll(".thread");
-  if (at >= 0 && document.activeElement === parts.page) threads[Math.min(at, threads.length - 1)]?.querySelector("button")?.focus();
 }
 
 // ---- Settings ----
@@ -785,7 +796,9 @@ async function putDomain({ name, use_port80 }) {
   drawn.delete(parts?.main);
   await refresh();
   // An inert page loses its focus.
-  if (focus && document.activeElement === document.body) app.querySelector(`[data-focus="${CSS.escape(focus)}"]`)?.focus();
+  if (!focus || document.activeElement !== document.body) return;
+  const el = app.querySelector(`[data-focus="${CSS.escape(focus)}"]`);
+  (el?.disabled ? app.querySelector("[data-focus=domain]") : el)?.focus();
 }
 
 async function openDomain(url) {
@@ -798,7 +811,7 @@ async function openDomain(url) {
 function drawDomain(d) {
   const input = h("input", { type: "text", "data-focus": "domain", value: domainText ?? d.name, placeholder: "slack.localhost", "aria-label": t("web.set.domain"), autocomplete: "off", autocapitalize: "off", spellcheck: false, maxLength: 253,
     oninput: () => { domainText = input.value; sync(); } });
-  const save = h("button", { type: "submit", class: "btn" }, t("web.save"));
+  const save = h("button", { type: "submit", class: "btn", "data-focus": "domain-save" }, t("web.save"));
   const sync = () => { save.disabled = input.value.trim() === d.name; };
   sync();
   const again = h("button", { type: "button", class: "btn", "data-focus": "domain-check", onclick: () => saveDomain({}) }, t("web.set.domainCheck"));

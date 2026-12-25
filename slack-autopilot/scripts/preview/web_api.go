@@ -47,6 +47,8 @@ type webListener struct {
 	Label  string `json:"label"`
 	Detail string `json:"detail"`
 	Gap    string `json:"gap"`
+	// Grace: the outage may still be a routine restart or a blip (see inGrace).
+	Grace bool `json:"grace"`
 }
 
 type webSettings struct {
@@ -151,9 +153,6 @@ func (ws *webServer) routes(mux *http.ServeMux) {
 
 // answer writes v, or err: a refused change is a conflict the page explains, not a server fault.
 func (ws *webServer) answer(w http.ResponseWriter, v any, err error) {
-	if errors.Is(err, errDraftNotPending) || errors.Is(err, errTaskDraftNotPending) {
-		err = errors.New(T("web.err.notPending"))
-	}
 	if err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -203,7 +202,8 @@ func (ws *webServer) state(now time.Time) (webState, error) {
 		return out, err
 	}
 	label, _ := st.settingsStatus(now)
-	out.Listener = webListener{State: st.EffectiveState, Label: label, Detail: st.shownDetail(), Gap: st.gapText(now)}
+	out.Listener = webListener{State: st.EffectiveState, Label: label, Detail: st.shownDetail(), Gap: st.gapText(now),
+		Grace: (st.EffectiveState == listenStopped || st.EffectiveState == listenDisconnected) && st.inGrace(now)}
 	out.Settings, err = ws.settings()
 	return out, err
 }
@@ -311,6 +311,13 @@ func (ws *webServer) handleDraftAction(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusNotFound, fmt.Errorf("unknown action %q", action))
 		return
+	}
+	if errors.Is(err, errDraftNotPending) || errors.Is(err, errTaskDraftNotPending) {
+		key := "web.err.notPending"
+		if d, e := ws.store.GetDraft(id); e == nil && d.Status == "sending" {
+			key = "web.err.sending"
+		}
+		err = errors.New(T(key))
 	}
 	ws.answer(w, struct{}{}, err)
 }

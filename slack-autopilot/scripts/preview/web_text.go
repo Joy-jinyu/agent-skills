@@ -44,6 +44,7 @@ var webText = map[string][5]string{
 	"web.err.noAnswer":   {"The web console did not answer. Check what happened before you try again.", "网页控制台没有响应，请先确认结果再重试。", "網頁控制台沒有回應，請先確認結果再重試。", "Web コンソールから応答がありません。結果を確認してからやり直してください。", "웹 콘솔이 응답하지 않았습니다. 결과를 확인한 뒤 다시 시도하세요."},
 	"web.err.signedOut":  {"You are signed out. Your text is still here. To go on, run this in a terminal: %s", "登录已失效，正在编辑的内容还在。要继续，请在终端运行：%s", "登入已失效，正在編輯的內容還在。要繼續，請在終端機執行：%s", "サインインが切れました。編集中の内容は残っています。続けるにはターミナルで実行してください: %s", "로그인이 만료되었습니다. 편집 중인 내용은 남아 있습니다. 계속하려면 터미널에서 실행하세요: %s"},
 	"web.err.notPending": {"This draft was already sent, skipped or deleted.", "这条草稿已经发送、跳过或删除了。", "這則草稿已經傳送、略過或刪除了。", "この下書きはすでに送信、スキップ、または削除されています。", "이 초안은 이미 전송, 건너뛰기 또는 삭제되었습니다."},
+	"web.err.sending":    {"This draft is being sent right now.", "这条草稿正在发送。", "這則草稿正在傳送。", "この下書きは送信中です。", "이 초안은 지금 전송 중입니다."},
 	"web.err.days":       {"Pick at least one day.", "请至少选择一天。", "請至少選擇一天。", "曜日を 1 つ以上選んでください。", "요일을 하나 이상 선택하세요."},
 	"web.err.hours":      {"The start and end time are the same.", "开始时间和结束时间相同。", "開始時間和結束時間相同。", "開始時刻と終了時刻が同じです。", "시작 시간과 종료 시간이 같습니다."},
 	"web.err.wakeEmpty":  {"a wake word cannot be empty", "唤醒词不能为空", "喚醒詞不能為空", "ウェイクワードを入力してください", "호출어를 입력하세요"},

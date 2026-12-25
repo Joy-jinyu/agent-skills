@@ -51,7 +51,7 @@ ul { list-style: none; }
 .clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .push { margin-inline-start: auto; }
 a { color: var(--accent); text-underline-offset: .18em; text-decoration-thickness: 1px; }
-[tabindex="-1"]:not(button):focus { outline: 0; }
+[tabindex="-1"]:not(button, li):focus { outline: 0; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 svg.i { width: 1.125rem; height: 1.125rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
