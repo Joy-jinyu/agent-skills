@@ -94,7 +94,9 @@ func (ws *webServer) routes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("GET /api/text", func(w http.ResponseWriter, _ *http.Request) {
 		_ = applyStoredLanguage(ws.store)
-		writeJSON(w, webTexts())
+		out := webTexts()
+		out["command"] = ws.openCommand()
+		writeJSON(w, out)
 	})
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, _ *http.Request) {
 		state, err := ws.state(time.Now())

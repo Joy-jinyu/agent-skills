@@ -8,12 +8,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -22,12 +25,16 @@ import (
 // server also holds port 80, at http://<name>/, whatever the port is. The literal address always keeps working.
 //
 // http://<name>/ has a token of its own. Once port 80 is given up, its next owner serves that origin and can read what
-// the browser stored for it, so that token is replaced, also at every start, while pages on the port stay signed in.
+// the browser stored for it, so that token is replaced whenever that address changes hands, and at every start, while
+// pages on the port stay signed in. A change that this server did not make is usually noticed within a few
+// seconds (webDomainCheck).
 const (
-	stateWebDomain = "web_domain"
-	stateWebPort80 = "web_port80" // "off": leave port 80 to other programs
-	webHTTPPort    = 80
-	webProbeWait   = time.Second
+	stateWebDomain  = "web_domain"
+	stateWebPort80  = "web_port80" // "off": leave port 80 to other programs
+	webHTTPPort     = 80
+	webProbeWait    = time.Second
+	webDomainCheck  = 5 * time.Second
+	webPort80Header = "X-Autopilot-Port80"
 
 	port80Held   = "held"
 	port80Busy   = "busy"
@@ -42,12 +49,14 @@ type webDomain struct {
 	Port80    string `json:"port80"`
 	// URL is the address with the name that opens this page; empty: none does.
 	URL string `json:"url"`
-	// Fix is the command that points the name at this computer, set when URL is empty.
+	// Fix is the command that points the name at this computer. Without it and URL, another program is in the way.
 	Fix string `json:"fix"`
 }
 
 var (
-	domainLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	loopbackIPs  = []string{"127.0.0.1", "::1"}
+	numericLabel = regexp.MustCompile(`^([0-9]+|0x[0-9a-f]*)$`)
+	domainLabel  = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	// Browsers only open names under these over HTTPS, which this server does not speak.
 	httpsOnlyTLDs = []string{"app", "bank", "boo", "channel", "dad", "day", "dev", "esq", "foo", "ing", "insurance", "meme", "mov", "new", "nexus", "page", "phd", "prof", "rsvp", "zip"}
 )
@@ -62,7 +71,7 @@ func parseDomain(raw string) (string, error) {
 	labels := strings.Split(name, ".")
 	last := labels[len(labels)-1]
 	// A numeric last label makes it an IP address to browsers.
-	if _, err := strconv.Atoi(last); err == nil || len(name) > 253 || slices.ContainsFunc(labels, func(l string) bool { return !domainLabel.MatchString(l) }) {
+	if numericLabel.MatchString(last) || len(name) > 253 || slices.ContainsFunc(labels, func(l string) bool { return !domainLabel.MatchString(l) }) {
 		return "", errors.New(T("web.err.domain"))
 	}
 	if slices.Contains(httpsOnlyTLDs, last) {
@@ -119,34 +128,80 @@ func listenHTTPPort(port int) (net.Listener, error) {
 	return loopbackOnly{ln}, nil
 }
 
-// answersAt reports whether the server with this id answers at base. It never sends a token, so any program may be
-// asked. dial overrides the address the name leads to.
-func answersAt(base, id, dial string) bool {
-	if id == "" {
-		return false
-	}
+// hello asks the program at base for its id, without sending it anything secret. A connection goes to dial when that is
+// set, else where the system says the name leads, but never to another computer. reached is false when nothing accepts the connection, onPort80 is true
+// for an answer that came straight from the server's own listener on port 80 rather than through a proxy.
+func hello(base, dial string) (id string, reached, onPort80 bool) {
+	var accepted atomic.Bool // the dial can outlive the request
+	dialer := &net.Dialer{Control: func(_, address string, _ syscall.RawConn) error {
+		if ip, err := netip.ParseAddrPort(address); err != nil || !ip.Addr().Unmap().IsLoopback() {
+			return errors.New("not this computer")
+		}
+		return nil
+	}}
 	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if dial != "" {
 			addr = dial
-		} else if host, port, err := net.SplitHostPort(addr); err == nil && strings.HasSuffix(host, ".localhost") {
-			// Browsers take these for this computer without asking the system's resolver, which may not know them.
-			addr = net.JoinHostPort("127.0.0.1", port)
 		}
-		return (&net.Dialer{}).DialContext(ctx, network, addr)
+		c, err := dialer.DialContext(ctx, network, addr)
+		if err == nil {
+			accepted.Store(true)
+		}
+		return c, err
 	}}
 	client := &http.Client{Timeout: webProbeWait, Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Get(base + "api/hello")
 	if err != nil {
-		return false
+		return "", accepted.Load(), false
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256))
-	return err == nil && resp.StatusCode == http.StatusOK && string(raw) == id
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return "", true, false
+	}
+	return string(raw), true, resp.Header.Get(webPort80Header) != ""
+}
+
+// leadsHere reports whether base opens the server with this id on this computer. Browsers may try either loopback
+// address first, so another program on just one of them counts as in the way. onPort80 asks for hello's onPort80.
+func leadsHere(base, id string, port int, onPort80 bool) bool {
+	for _, ip := range loopbackIPs {
+		got, reached, direct := hello(base, net.JoinHostPort(ip, strconv.Itoa(port)))
+		if !reached && ip != loopbackIPs[0] {
+			continue
+		}
+		if got != id || id == "" || onPort80 && !direct {
+			return false
+		}
+	}
+	return true
+}
+
+// isLocalhost: browsers take these names for this computer without asking the system's resolver, which may not know them.
+func isLocalhost(name string) bool {
+	return name == "localhost" || strings.HasSuffix(name, ".localhost")
+}
+
+// answersAt reports whether a browser that opens base gets the server with this id.
+func answersAt(base, id string) bool {
+	u, err := url.Parse(base)
+	if err != nil {
+		return false
+	}
+	if isLocalhost(u.Hostname()) {
+		port := webHTTPPort
+		if u.Port() != "" {
+			port, _ = strconv.Atoi(u.Port())
+		}
+		return leadsHere(base, id, port, false)
+	}
+	got, _, _ := hello(base, "")
+	return id != "" && got == id
 }
 
 // pageURL is the address to open the page at: the one with the name while it works.
 func (i webInfo) pageURL() string {
-	if i.DomainURL != "" && answersAt(i.DomainURL, i.ID, "") {
+	if i.DomainURL != "" && answersAt(i.DomainURL, i.ID) {
 		return i.DomainURL
 	}
 	return i.url()
@@ -180,14 +235,30 @@ func (ws *webServer) currentDomain() webDomain {
 	return ws.domain
 }
 
-// applyDomain saves the name and the use of port 80, takes them into use or gives them up, and leaves the outcome in
-// web.json for the commands. Pages already open on the port are not disturbed.
-func (ws *webServer) applyDomain(name string, usePort80 bool) error {
+// changeDomain saves the settings and puts them into effect.
+func (ws *webServer) changeDomain(name string, usePort80 bool) error {
 	ws.domainMu.Lock()
 	defer ws.domainMu.Unlock()
 	if err := ws.store.SetWebDomain(name, usePort80); err != nil {
 		return err
 	}
+	return ws.applyDomain(name, usePort80)
+}
+
+// startDomain puts the saved settings into effect.
+func (ws *webServer) startDomain() error {
+	ws.domainMu.Lock()
+	defer ws.domainMu.Unlock()
+	name, usePort80, err := ws.store.WebDomain()
+	if err != nil {
+		return err
+	}
+	return ws.applyDomain(name, usePort80)
+}
+
+// applyDomain takes the name and port 80 into use, or gives them up. Pages already open on the port are not disturbed.
+// The caller holds domainMu.
+func (ws *webServer) applyDomain(name string, usePort80 bool) error {
 	// A page can only be asked for under the name once the server accepts it.
 	ws.mu.Lock()
 	ws.name = name
@@ -199,32 +270,68 @@ func (ws *webServer) applyDomain(name string, usePort80 bool) error {
 	} else {
 		ws.releaseHTTPPort()
 	}
-	if name != "" {
-		// Without port 80 the bare name can still lead here, through a proxy that the user runs on it.
-		for _, base := range []string{"http://" + ws.bareHost(name) + "/", fmt.Sprintf("http://%s:%d/", name, ws.info.Port)} {
-			if answersAt(base, ws.info.ID, "") {
-				d.URL = base
-				break
-			}
-		}
-		if d.URL == "" {
-			d.Fix = fmt.Sprintf("echo '127.0.0.1 %s' | sudo tee -a /etc/hosts", name)
+	return ws.publishDomain(ws.locateDomain(d))
+}
+
+// recheckDomain notices that the name began to lead somewhere else, or here again. It never takes port 80: the program
+// that has it may only be restarting.
+func (ws *webServer) recheckDomain() error {
+	ws.domainMu.Lock()
+	defer ws.domainMu.Unlock()
+	old := ws.currentDomain()
+	if old.Name == "" {
+		return nil
+	}
+	d := old
+	// One missed answer proves nothing on a busy computer.
+	if d.Port80 == port80Held && !ws.onHTTPPort(d.Name) && !ws.onHTTPPort(d.Name) {
+		ws.releaseHTTPPort()
+		d.Port80 = port80Busy
+	}
+	if ws.locateDomain(d) == old {
+		return nil
+	}
+	if d = ws.locateDomain(d); d == old {
+		return nil
+	}
+	return ws.publishDomain(d)
+}
+
+// locateDomain fills in the address that works, or else the command that would make one work.
+func (ws *webServer) locateDomain(d webDomain) webDomain {
+	d.URL, d.Fix = "", ""
+	if d.Name == "" {
+		return d
+	}
+	// Without port 80 the bare name can still lead here, through a proxy that the user runs on it.
+	for _, base := range []string{"http://" + ws.bareHost(d.Name) + "/", fmt.Sprintf("http://%s:%d/", d.Name, ws.info.Port)} {
+		if answersAt(base, ws.info.ID) {
+			d.URL = base
+			return d
 		}
 	}
+	// A name that always leads here has another program in the way instead.
+	if !isLocalhost(d.Name) {
+		d.Fix = fmt.Sprintf("echo '127.0.0.1 %s' | sudo tee -a /etc/hosts", d.Name)
+	}
+	return d
+}
 
+// publishDomain makes d what the page shows, and saves it in web.json for the commands.
+func (ws *webServer) publishDomain(d webDomain) error {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	held := d.Port80 == port80Held
-	if name == "" {
+	if d.Name == "" {
 		ws.info.DomainToken = ""
-	} else if ws.info.DomainToken == "" || ws.info.Domain != name || ws.info.HoldsPort80 != held {
+	} else if ws.info.DomainToken == "" || ws.info.Domain != d.Name || ws.info.HoldsPort80 != held || ws.info.DomainURL != d.URL {
 		token, err := randomHex(32)
 		if err != nil {
 			return err
 		}
 		ws.info.DomainToken = token
 	}
-	ws.info.Domain, ws.info.HoldsPort80, ws.info.DomainURL = name, held, d.URL
+	ws.info.Domain, ws.info.HoldsPort80, ws.info.DomainURL = d.Name, held, d.URL
 	ws.domain = d
 	raw, err := json.Marshal(ws.info)
 	if err != nil {
@@ -243,15 +350,25 @@ func (ws *webServer) claimHTTPPort(name string) string {
 		if err != nil {
 			return port80Busy
 		}
-		ws.httpLn, ws.httpSrv = ln, &http.Server{Handler: ws.handler(), ReadHeaderTimeout: webHeaderWait}
+		handler := ws.handler()
+		ws.httpLn, ws.httpSrv = ln, &http.Server{ReadHeaderTimeout: webHeaderWait, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(webPort80Header, "1")
+			handler.ServeHTTP(w, r)
+		})}
 		go func(srv *http.Server) { _ = srv.Serve(ln) }(ws.httpSrv)
 	}
-	// Listening on all addresses can succeed while another program holds the loopback one, and gets the requests.
-	if !answersAt("http://"+ws.bareHost(name)+"/", ws.info.ID, fmt.Sprintf("127.0.0.1:%d", ws.httpPort)) {
+	// macOS lets two programs listen on one port when their addresses differ, so a successful listen is no proof that
+	// the port was free. Staying on it next to a proxy would keep the proxy from starting again.
+	if !ws.onHTTPPort(name) {
 		ws.releaseHTTPPort()
 		return port80Busy
 	}
 	return port80Held
+}
+
+// onHTTPPort reports whether requests to port 80 of this computer arrive at this server's own listener.
+func (ws *webServer) onHTTPPort(name string) bool {
+	return leadsHere("http://"+ws.bareHost(name)+"/", ws.info.ID, ws.httpPort, true)
 }
 
 // releaseHTTPPort frees port 80 at once; a request being answered on it, such as the one that asked for this, ends.
@@ -259,6 +376,9 @@ func (ws *webServer) releaseHTTPPort() {
 	if ws.httpSrv == nil {
 		return
 	}
+	ws.mu.Lock()
+	ws.info.DomainToken = "" // before anyone else can have the port
+	ws.mu.Unlock()
 	srv := ws.httpSrv
 	_ = ws.httpLn.Close()
 	ws.httpLn, ws.httpSrv = nil, nil
@@ -285,7 +405,7 @@ func (ws *webServer) handleDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	before, _ := ws.tokenFor(r.Host)
-	if err := ws.applyDomain(name, in.UsePort80); err != nil {
+	if err := ws.changeDomain(name, in.UsePort80); err != nil {
 		ws.answer(w, nil, err)
 		return
 	}

@@ -198,6 +198,7 @@ var webText = map[string][5]string{
 	"web.set.domainOpen":    {"Open", "打开", "開啟", "開く", "열기"},
 	"web.set.domainWorks":   {"Available at %s", "可以用 %s 打开", "可以用 %s 開啟", "%s で開けます", "%s 주소로 열 수 있습니다"},
 	"web.set.domainFix":     {"%s does not lead to this computer yet. Run this in a terminal, then check again:", "%s 还没有指向这台电脑。在终端运行下面的命令，再重新检查：", "%s 還沒有指向這台電腦。在終端機執行下面的命令，再重新檢查：", "%s はまだこのコンピューターを指していません。ターミナルで次を実行してから、もう一度確認してください:", "%s 이름이 아직 이 컴퓨터를 가리키지 않습니다. 터미널에서 다음을 실행한 뒤 다시 확인하세요:"},
+	"web.set.domainTaken":   {"Another program answers at %s on this computer. Stop it, then check again.", "这台电脑上有其他程序占用了 %s，关掉后再重新检查。", "這台電腦上有其他程式佔用了 %s，關掉後再重新檢查。", "このコンピューターでは、ほかのプログラムが %s に応答しています。終了してから、もう一度確認してください。", "이 컴퓨터에서 다른 프로그램이 %s 주소에 응답하고 있습니다. 종료한 뒤 다시 확인하세요."},
 	"web.set.domainCheck":   {"Check again", "重新检查", "重新檢查", "もう一度確認", "다시 확인"},
 	"web.set.port80":        {"Leave out the port", "地址不带端口", "網址不帶連接埠", "ポート番号を省く", "주소에서 포트 생략"},
 	"web.set.port80Help":    {"Uses port 80 on this computer. Turn it off when another program needs that port.", "会占用本机的 80 端口。其他程序要用 80 时请关掉。", "會佔用本機的 80 連接埠。其他程式要用 80 時請關掉。", "このコンピューターのポート 80 を使います。ほかのプログラムが使うときはオフにしてください。", "이 컴퓨터의 80번 포트를 사용합니다. 다른 프로그램이 이 포트를 써야 하면 끄세요."},

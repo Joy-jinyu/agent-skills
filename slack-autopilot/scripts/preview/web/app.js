@@ -129,6 +129,9 @@ async function api(method, path, body) {
     headers: { "X-Autopilot-Token": token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  // The console no longer has this address: its name was changed in another tab.
+  // Text being typed stays on screen.
+  if (res.status === 403 && !dirty() && rulesText === null) throw new SignedOut();
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
     signInCommand = data.command;
@@ -768,9 +771,9 @@ function drawDomain(d) {
   return card(
     field(t("web.set.domain"), t("web.set.domainHelp"), h("form", { class: "inline", onsubmit: (e) => { e.preventDefault(); saveDomain({ name: input.value }); } }, input, save)),
     d.url && field(t("web.set.domainWorks", d.url), "", elsewhere ? h("button", { type: "button", class: "btn", "data-focus": "domain-open", onclick: () => openDomain(d.url) }, icon("out"), t("web.set.domainOpen")) : h("span")),
-    d.fix && h("div", { class: "group" }, h("p", {}, t("web.set.domainFix", d.name)), h("code", { class: "command" }, d.fix), h("div", {}, again)),
+    d.name && !d.url && h("div", { class: "group" }, h("p", {}, t(d.fix ? "web.set.domainFix" : "web.set.domainTaken", d.name)), d.fix && h("code", { class: "command" }, d.fix), h("div", {}, again)),
     d.name && field(t("web.set.port80"), blocked === "busy" ? t("web.set.port80Busy") : blocked ? t("web.set.port80Denied") : t("web.set.port80Help"),
-      h("div", { class: "inline" }, blocked === "busy" && !d.fix && again, toggle("port80", d.use_port80, (on) => saveDomain({ use_port80: on })))));
+      h("div", { class: "inline" }, blocked === "busy" && d.url && again, toggle("port80", d.use_port80, (on) => saveDomain({ use_port80: on })))));
 }
 
 function drawGeneral(s) {
@@ -931,6 +934,7 @@ async function loadText() {
   const out = await api("GET", "text");
   words = out.text;
   choices = out;
+  signInCommand = out.command;
 }
 
 let refreshing = null;

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -136,7 +137,7 @@ func TestDomainNames(t *testing.T) {
 			t.Errorf("%q: %q, %v; want %q", raw, got, err, want)
 		}
 	}
-	for _, raw := range []string{"slack.dev", "a.app", "127.0.0.1", "[::1]", "a:80", "a/b", "a b", "-a.localhost", "a..b", "a_b.localhost",
+	for _, raw := range []string{"slack.dev", "a.app", "127.0.0.1", "[::1]", "a:80", "a/b", "a b", "-a.localhost", "a..b", "a.0x7f", "a.99999999999999999999", "a_b.localhost",
 		"https://slack.localhost", "a.localhost'; echo", "例子.localhost", strings.Repeat("a.", 130) + "localhost"} {
 		if got, err := parseDomain(raw); err == nil {
 			t.Errorf("%q was accepted as %q", raw, got)
@@ -254,6 +255,108 @@ func TestSavedDomainIsTheOneInUse(t *testing.T) {
 		if err != nil || name != live.Name || usePort80 != live.UsePort80 {
 			t.Fatalf("round %d: saved %q %v (%v), in use %+v", round, name, usePort80, err, live)
 		}
+	}
+}
+
+// occupy runs another program's server on address; it skips the test where the system has no such address.
+func occupy(t *testing.T, address string, handler http.Handler) *http.Server {
+	t.Helper()
+	network := "tcp"
+	if strings.HasPrefix(address, "0.0.0.0:") {
+		network = "tcp4" // like nginx; Go would take the IPv6 addresses too
+	}
+	ln, err := net.Listen(network, address)
+	if err != nil && strings.Contains(address, "::1") {
+		t.Skip("no IPv6 here:", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: handler}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return srv
+}
+
+// proxy forwards to the console with the Host unchanged.
+func (d *domainTest) proxy() http.Handler {
+	target, _ := url.Parse(d.base)
+	return &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
+		r.SetURL(target)
+		r.Out.Host = r.In.Host
+	}}
+}
+
+func (d *domainTest) recheck() webDomain {
+	d.t.Helper()
+	if err := d.ws.recheckDomain(); err != nil {
+		d.t.Fatal(err)
+	}
+	return d.ws.currentDomain()
+}
+
+// TestPort80StaysWithTheProxy: the proxy that forwards the name here must be able to restart, and its successor must not
+// get a working token.
+func TestPort80StaysWithTheProxy(t *testing.T) {
+	d := newDomainTest(t)
+	address := fmt.Sprintf("0.0.0.0:%d", d.port)
+	proxy := occupy(t, address, d.proxy())
+	const name = "slack.localhost"
+	bare := "http://" + d.bareHost(name) + "/"
+	got := d.save(d.base, d.mainHost(), testToken, name, true)
+	if got.domain.Port80 != port80Busy || got.domain.URL != bare {
+		t.Fatalf("behind the proxy: %+v", got.domain)
+	}
+	token := d.signIn(bare + "#code=" + d.code())
+	if d.recheck(); d.signIn(bare+"#code="+d.code()) != token {
+		t.Error("a check that found no change replaced the token")
+	}
+	proxy.Close()
+	occupy(t, address, http.NotFoundHandler()) // fails if the console joined the port
+	if now := d.recheck(); now.URL == bare {
+		t.Errorf("after another program took over: %+v", now)
+	}
+	if status, _ := d.do("GET", d.base, d.bareHost(name), "/api/state", token, ""); status != 401 {
+		t.Errorf("the token the old address kept: status %d", status)
+	}
+}
+
+// TestAnotherProgramTakesTheLoopbackAddress: browsers reach it instead of the console, which keeps its own listener.
+func TestAnotherProgramTakesTheLoopbackAddress(t *testing.T) {
+	for _, ip := range loopbackIPs {
+		t.Run(ip, func(t *testing.T) {
+			d := newDomainTest(t)
+			const name = "slack.localhost"
+			url80 := d.save(d.base, d.mainHost(), testToken, name, true).domain.URL
+			token := d.signIn(url80 + "#code=" + d.code())
+			ln, err := net.Listen("tcp", net.JoinHostPort(ip, fmt.Sprint(d.port)))
+			if err != nil {
+				t.Skip("the system keeps the address for the console:", err)
+			}
+			other := &http.Server{Handler: d.proxy()}
+			go func() { _ = other.Serve(ln) }()
+			defer other.Close()
+			if now := d.recheck(); now.Port80 != port80Busy {
+				t.Errorf("port 80: %+v", now)
+			}
+			if status, _ := d.do("GET", d.base, d.bareHost(name), "/api/state", token, ""); status != 401 {
+				t.Errorf("the old token: status %d", status)
+			}
+		})
+	}
+}
+
+// TestNameIsNotOpenedAtAnotherProgram: a browser may try ::1 first, where the console does not listen on its own port.
+func TestNameIsNotOpenedAtAnotherProgram(t *testing.T) {
+	d := newDomainTest(t)
+	other := occupy(t, fmt.Sprintf("[::1]:%d", d.ws.info.Port), http.NotFoundHandler())
+	const name = "slack.localhost"
+	if got := d.save(d.base, d.mainHost(), testToken, name, false); got.domain.URL != "" {
+		t.Errorf("offered %s", got.domain.URL)
+	}
+	other.Close()
+	if now := d.recheck(); now.URL != fmt.Sprintf("http://%s:%d/", name, d.ws.info.Port) {
+		t.Errorf("after the other program stopped: %+v", now)
 	}
 }
 

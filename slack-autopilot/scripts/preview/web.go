@@ -483,14 +483,24 @@ func serveWeb(root string, port int) error {
 	}()
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(ln) }()
-	name, usePort80, err := store.WebDomain()
-	if err != nil {
-		return err
-	}
 	// Writes web.json, which tells the commands that the server is ready.
-	if err := ws.applyDomain(name, usePort80); err != nil {
+	if err := ws.startDomain(); err != nil {
 		return err
 	}
+	go func() {
+		tick := time.NewTicker(webDomainCheck)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				if err := ws.recheckDomain(); err != nil {
+					fmt.Fprintln(os.Stderr, "custom domain:", err)
+				}
+			}
+		}
+	}()
 	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
@@ -525,7 +535,7 @@ func (ws *webServer) handler() http.Handler {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "not signed in",
-				"command": "bash " + shellQuote(filepath.Join(ws.scripts, "autopilot.sh")) + " web open"})
+				"command": ws.openCommand()})
 			return
 		}
 		api.ServeHTTP(w, r)
@@ -544,6 +554,11 @@ func (ws *webServer) handler() http.Handler {
 		r.Body = http.MaxBytesReader(w, r.Body, webBodyMax)
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// openCommand is what a page that is not signed in tells the user to run.
+func (ws *webServer) openCommand() string {
+	return "bash " + shellQuote(filepath.Join(ws.scripts, "autopilot.sh")) + " web open"
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
