@@ -771,6 +771,8 @@ func (s *Store) ResolvePendingSelection(drafts []Draft) (int, string, error) {
 func (s *Store) UpdateDraft(d Draft) error { return s.updateDraft(d, nil) }
 
 // errChangedMeanwhile refuses a change based on a text that is no longer the draft's.
+var errDraftNotPending = errors.New("draft is not pending or does not exist")
+
 var errChangedMeanwhile = errors.New("changed meanwhile")
 
 // UpdateDraftFrom is UpdateDraft for an edit that started from the body base; it fails with errChangedMeanwhile when
@@ -829,7 +831,7 @@ func (s *Store) MarkSkipped(id string) error {
 		if err := s.refuseInFlight(id); err != nil {
 			return err
 		}
-		return fmt.Errorf("draft is not pending or does not exist: %s", id)
+		return fmt.Errorf("%w: %s", errDraftNotPending, id)
 	}
 	if _, err := tx.Exec(`DELETE FROM app_state WHERE key = 'current_draft_id' AND value = ?`, id); err != nil {
 		return err

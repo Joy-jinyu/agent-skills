@@ -11,7 +11,7 @@ let token = localStorage.getItem(TOKEN_KEY) || "";
 let words = {};
 let choices = { languages: [], themes: [], groups: [], appearances: [], accents: [], designs: [] };
 let state = null;
-let offline = false;
+let offline = ""; // why the state could not be read
 let localRules = null;
 let permission = null;
 const ui = { view: "drafts", box: "pending", query: "", draft: "", at: 0, messages: "unread", section: "alerts" };
@@ -121,6 +121,7 @@ function toast(text) {
 
 class SignedOut extends Error {}
 class Changed extends Error {}
+class NoAnswer extends Error {}
 let signInCommand = "";
 
 async function api(method, path, body) {
@@ -128,13 +129,15 @@ async function api(method, path, body) {
     method,
     headers: { "X-Autopilot-Token": token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
     body: body === undefined ? undefined : JSON.stringify(body),
-  }).catch(() => { throw new Error(t("web.offline")); });
+  }).catch(() => { throw new NoAnswer(t("web.err.noAnswer")); });
   // The console no longer has this address: its name was changed in another tab.
   // Text being typed stays on screen.
-  if (res.status === 403 && !dirty() && rulesText === null) throw new SignedOut();
+  const typing = dirty() || rulesText !== null;
+  if (res.status === 403 && !typing) throw new SignedOut();
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
     signInCommand = data.command;
+    if (typing) throw new Error(t("web.err.signedOut", signInCommand));
     throw new SignedOut();
   }
   if (data.error === "changed meanwhile") throw new Changed(t("web.err.changed"));
@@ -255,7 +258,7 @@ function render() {
   document.documentElement.lang = state.settings.language;
   document.title = (state.unread + state.counts.pending ? `(${state.unread + state.counts.pending}) ` : "") + "Slack Autopilot";
   region(parts.side, [ui.view, state.counts.pending, state.unread, state.listener, state.nag_running, words["web.nav.drafts"]], drawSide);
-  region(parts.notice, [offline, state.alert_error, ui.view, state.settings.alerts.enabled, state.settings.language], drawNotice);
+  region(parts.notice, [offline, state.alert_error, ui.view, state.settings.alerts.enabled, state.listener, state.nag_running, state.settings.language], drawNotice);
   const layout = { drafts: "split", messages: "page", settings: "prefs" }[ui.view];
   if (parts.view !== ui.view) {
     parts.view = ui.view;
@@ -296,12 +299,15 @@ function drawSide() {
 }
 
 function drawNotice() {
-  if (offline) return h("div", { class: "notice", role: "alert" }, h("p", {}, t("web.offline")));
+  if (offline) return h("div", { class: "notice", role: "alert" }, h("p", {}, offline));
   if (state.alert_error) return h("div", { class: "notice", role: "alert" }, h("p", {}, t("web.alertFailed") + ": " + state.alert_error));
-  if (ui.view === "messages" && !state.settings.alerts.enabled) {
-    return h("div", { class: "notice" }, h("p", {}, t("web.alertsOff")), h("button", { class: "btn push", type: "button", onclick: () => { ui.section = "alerts"; go("settings"); } }, t("web.alertsSetUp")));
-  }
-  return null;
+  const l = state.listener;
+  // Where the side bar has no room for these words (app.css).
+  const stopped = l.state !== "connected" ? [t("settings.listener"), l.label, t("web.startHint")] : state.nag_running ? null : [t("web.nagStopped")];
+  return [
+    stopped && h("div", { class: "notice narrow" }, h("p", {}, stopped.join(" · "))),
+    ui.view === "messages" && !state.settings.alerts.enabled && h("div", { class: "notice" }, h("p", {}, t("web.alertsOff")), h("button", { class: "btn push", type: "button", onclick: () => { ui.section = "alerts"; go("settings"); } }, t("web.alertsSetUp"))),
+  ];
 }
 
 // ---- Drafts ----
@@ -328,6 +334,7 @@ function selectBox(box) {
   ui.box = box;
   ui.draft = "";
   render();
+  parts.rows.parentElement.scrollTop = 0;
 }
 
 // duration reads as the current language writes it: "4 min 53 sec", "4分钟53秒".
@@ -353,7 +360,7 @@ const countdown = (d) => (state.nag_running ? t("web.autoIn", duration(d.seconds
 function draftBadge(d) {
   if (d.status === "sending") return h("span", { class: "tag" + (d.sending_stuck ? "" : " calm") }, t(d.sending_stuck ? "web.stuck" : "web.sending"));
   if (d.task_active) return h("span", { class: "tag calm" }, t("web.taskActive"));
-  if (d.seconds_left !== null) return h("span", { class: "tag num" }, countdown(d));
+  if (d.seconds_left !== null) return h("span", { class: "tag num", "data-left": d.id }, countdown(d));
   if (d.superseded_by) return h("span", { class: "tag calm" }, t("web.superseded"));
   return null;
 }
@@ -366,8 +373,10 @@ function renderDrafts() {
   if (!parts.rows?.isConnected) {
     parts.tabs = h("div", { class: "seg", role: "group" });
     parts.rows = h("div", { class: "rows", onkeydown: (e) => {
-      const to = { ArrowDown: "nextElementSibling", ArrowUp: "previousElementSibling" }[e.key];
-      if (to) { e.preventDefault(); e.target[to]?.focus(); }
+      const { nextElementSibling: ArrowDown, previousElementSibling: ArrowUp } = e.target;
+      const { firstElementChild: Home, lastElementChild: End } = parts.rows;
+      const keys = { ArrowDown, ArrowUp, Home, End };
+      if (e.key in keys) { e.preventDefault(); keys[e.key]?.focus(); }
     } });
     parts.search = h("input", { type: "search", value: ui.query, oninput: (e) => { ui.query = e.target.value; render(); } });
     parts.list.replaceChildren(h("div", { class: "list-head" }, parts.tabs, h("div", { class: "find" }, icon("search"), parts.search)), h("div", { class: "scroll" }, parts.rows));
@@ -377,13 +386,17 @@ function renderDrafts() {
   region(parts.tabs, [ui.box, state.counts, state.settings.language], () => ["pending", "sent", "skipped"].map((box) =>
     h("button", { type: "button", "data-focus": "box-" + box, "aria-pressed": String(ui.box === box), onclick: () => selectBox(box) },
       t("box." + box), state.counts[box] > 0 && h("span", { class: "pill" + (box === "pending" ? "" : " dim") }, state.counts[box]))));
-  region(parts.rows, [ui.draft, ui.box, ui.query, drafts.map((d) => [d.id, d.meta.to, d.place, d.status, d.seconds_left, d.task_active, d.sending_stuck, d.question, d.body]), state.nag_running, state.settings.language], () =>
+  // Tab stops once in the list, at the draft on screen; the arrow keys move inside it.
+  const current = drafts.some((d) => d.id === ui.draft) ? ui.draft : drafts[0]?.id;
+  region(parts.rows, [ui.draft, ui.box, ui.query, drafts.map((d) => [d.id, d.meta.to, d.place, d.status, d.seconds_left !== null, d.superseded_by, d.task_active, d.sending_stuck, d.question, d.body]), new Date().toDateString(), state.settings.language], () =>
     drafts.length === 0 ? ui.query && h("p", { class: "none" }, t("web.noMatch")) : drafts.map((d) =>
-      h("button", { type: "button", class: "row", "data-focus": "draft-" + d.id, "aria-current": String(d.id === ui.draft), onclick: () => selectDraft(d.id) },
+      h("button", { type: "button", class: "row", tabIndex: d.id === current ? 0 : -1, "data-focus": "draft-" + d.id, "aria-current": String(d.id === ui.draft), onclick: () => selectDraft(d.id) },
         avatar(d.meta.to || d.topic),
         h("span", { class: "row-in" },
           h("span", { class: "row-top" }, h("b", { class: "clip", title: d.meta.to || d.topic }, d.meta.to || d.topic), h("span", { class: "muted small clip", title: d.place }, d.place), h("span", { class: "muted small num push" }, shortDate(d.sent_at || d.meta.created))),
           h("span", { class: "row-text" }, d.question_plain || d.body_plain), draftBadge(d)))));
+
+  for (const el of parts.rows.querySelectorAll("[data-left]")) el.textContent = countdown(drafts.find((d) => d.id === el.dataset.left));
 
   const listed = state.drafts.find((x) => x.id === ui.draft);
   // An unsaved edit stays on screen even when its draft is gone.
@@ -395,8 +408,9 @@ function renderDrafts() {
     shown = null;
     const first = ui.box === "pending" && !ui.query && state.counts.pending === 0;
     return region(parts.detail, ["empty", first, ui.box, state.settings.language], () => h("div", { class: "empty" },
-      first ? [h("span", { class: "seal" }, icon("check")), h("h2", {}, t("web.noDrafts")), h("p", {}, t("web.noDraftsHelp"))] : h("p", {}, t(state.drafts.some((x) => inBox(x, ui.box)) ? "web.pickDraft" : "web.noneHere"))));
+      first ? [h("span", { class: "seal" }, icon("check")), h("h2", {}, t("web.noDrafts")), h("p", {}, t("web.noDraftsHelp"))] : h("p", {}, t("web.noneHere"))));
   }
+  if (shown?.id !== d.id) parts.detail.scrollTop = 0;
   shown = d;
   ui.at = Math.max(0, drafts.findIndex((x) => x.id === d.id));
   const before = edit, to = d.meta.channel + " " + (d.meta.thread_ts ?? "");
@@ -425,7 +439,7 @@ function drawLeft(listed, drafts) {
       onkeydown: (e) => { if (e.repeat || e.metaKey || e.ctrlKey) e.preventDefault(); },
       onclick: () => { selectDraft(next.id); parts.detail.querySelector("textarea")?.focus({ preventScroll: true }); } }, t(newer ? "web.showNewer" : "web.next"))
       : h("p", {}, t(ui.box === "pending" ? "web.noDrafts" : "web.noneHere"))));
-  if (shown && [document.body, parts.detail].includes(document.activeElement)) parts.detail.querySelector("button")?.focus({ preventScroll: true });
+  if (shown && [document.body, parts.detail, parts.rows].includes(document.activeElement)) parts.detail.querySelector("button")?.focus({ preventScroll: true });
   shown = null;
 }
 
@@ -460,6 +474,7 @@ function drawDraft(d, moved) {
   // run keeps the buttons off while a request is under way, so nothing is sent twice.
   async function run(work) {
     if (busy) return null;
+    const detail = parts.detail, inside = detail.contains(document.activeElement);
     busy = true;
     sync();
     try { return await work(); } finally {
@@ -467,6 +482,8 @@ function drawDraft(d, moved) {
       busy = false;
       drawn.delete(parts?.detail);
       render();
+      // The button that was pressed lost the focus while it was off.
+      if (inside && document.activeElement === document.body) detail.querySelector("textarea")?.focus({ preventScroll: true });
     }
   }
   // store saves the edit and returns the saved text and the draft's id (a new one when a newer draft replaced this one
@@ -575,6 +592,7 @@ function conversations(list) {
 
 function renderMessages() {
   const list = state.messages.filter((m) => ui.messages === "all" || !m.read);
+  const at = [...parts.page.querySelectorAll(".thread")].findIndex((el) => el.contains(document.activeElement));
   region(parts.page, [ui.messages, list, state.unread, state.settings.language], () => {
     const tab = (id, label, n) => h("button", { type: "button", "data-focus": "msg-" + id, "aria-pressed": String(ui.messages === id), onclick: () => { ui.messages = id; render(); } }, label, n > 0 && h("span", { class: "pill" }, n));
     const mark = (ids, read) => act("POST", "messages/read", { ids, read });
@@ -584,9 +602,9 @@ function renderMessages() {
       const last = msgs.at(-1), unread = msgs.filter((m) => !m.read), name = last.user_name || last.user;
       return h("li", { class: "thread" }, avatar(name), h("div", {},
         h("div", { class: "thread-top" }, h("b", { class: "clip", title: name }, name), h("span", { class: "muted small clip", title: last.place }, last.place),
-          last.link && h("a", { class: "btn quiet push", href: last.link, target: "_blank", rel: "noreferrer noopener", title: t("web.openSlack") }, icon("out"), t("web.openSlack")),
-          h("button", { type: "button", class: "btn quiet" + (last.link ? "" : " push"), "data-focus": "mark-" + msgs[0].id, onclick: () => mark((unread.length ? unread : [last]).map((m) => m.id), unread.length > 0) }, unread.length > 0 && icon("check"), t(unread.length ? "web.markRead" : "web.markUnread")),
-          msgs.length > 1 && bin(msgs.map((m) => m.id), t("web.deleteThread"))),
+          h("div", { class: "inline push" }, last.link && h("a", { class: "btn quiet", href: last.link, target: "_blank", rel: "noreferrer noopener", title: t("web.openSlack"), "aria-label": t("web.openSlack") }, icon("out"), h("span", {}, t("web.openSlack"))),
+          h("button", { type: "button", class: "btn quiet", "data-focus": "mark-" + msgs[0].id, onclick: () => mark((unread.length ? unread : [last]).map((m) => m.id), unread.length > 0) }, unread.length > 0 && icon("check"), t(unread.length ? "web.markRead" : "web.markUnread")),
+          msgs.length > 1 && bin(msgs.map((m) => m.id), t("web.deleteThread")))),
         h("div", { class: "lines" }, msgs.map((m) => h("div", { class: "line" + (m.read || ui.messages === "unread" ? "" : " new") }, h("div", { class: "pre" }, rich(m.plain)), h("time", { class: "num" }, slackTime(m.ts)), bin([m.id], t("web.delete")))))));
     };
     return [
@@ -598,6 +616,9 @@ function renderMessages() {
         : h("ul", {}, conversations(list).map(thread)),
     ];
   });
+  // The button that had the focus went with its message: go on at the message now in its place.
+  const threads = parts.page.querySelectorAll(".thread");
+  if (at >= 0 && document.activeElement === parts.page) threads[Math.min(at, threads.length - 1)]?.querySelector("button")?.focus();
 }
 
 // ---- Settings ----
@@ -742,6 +763,7 @@ const saveDomain = (patch) => {
 };
 
 async function putDomain({ name, use_port80 }) {
+  const { focus } = document.activeElement.dataset;
   try {
     // The page may have to move to another address, where what is being typed is lost.
     if (location.hostname === state.settings.domain.name && (dirty() || rulesText !== null)) throw new Error(t("web.unsaved"));
@@ -762,6 +784,8 @@ async function putDomain({ name, use_port80 }) {
   }
   drawn.delete(parts?.main);
   await refresh();
+  // An inert page loses its focus.
+  if (focus && document.activeElement === document.body) app.querySelector(`[data-focus="${CSS.escape(focus)}"]`)?.focus();
 }
 
 async function openDomain(url) {
@@ -959,12 +983,12 @@ async function refresh() {
       const next = await api("GET", "state");
       const lang = state?.settings.language;
       state = next;
-      offline = false;
+      offline = "";
       if (lang && lang !== next.settings.language) await loadText();
     } catch (err) {
       if (err instanceof SignedOut) return gate();
       if (!state) throw err;
-      offline = true;
+      offline = err instanceof NoAnswer ? t("web.offline") : err.message;
     }
     render();
   })().finally(() => { refreshing = null; });
@@ -997,8 +1021,12 @@ async function start() {
 
 const poll = () => refresh().catch((err) => { console.error(err); toast(err.message); });
 
-// Another tab signed in: a page left on the sign-in hint can use its token.
-addEventListener("storage", (e) => { if (e.key === TOKEN_KEY && !state) location.reload(); });
+// Another tab signed in: this page can use its token.
+addEventListener("storage", (e) => {
+  if (e.key !== TOKEN_KEY || !e.newValue) return;
+  if (state) token = e.newValue;
+  else location.reload();
+});
 // A tab that comes back to the front catches up at once; the browser slows its timer while it is hidden.
 document.addEventListener("visibilitychange", () => { if (!document.hidden && state) poll(); });
 addEventListener("beforeunload", (e) => { if (dirty() || rulesText !== null) e.preventDefault(); });

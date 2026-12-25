@@ -51,7 +51,7 @@ ul { list-style: none; }
 .clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .push { margin-inline-start: auto; }
 a { color: var(--accent); text-underline-offset: .18em; text-decoration-thickness: 1px; }
-[tabindex="-1"]:focus { outline: 0; }
+[tabindex="-1"]:not(button):focus { outline: 0; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 svg.i { width: 1.125rem; height: 1.125rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
@@ -114,6 +114,7 @@ input[type=checkbox]:not(.switch) { width: 1.0625rem; height: 1.0625rem; margin:
 .health.bad b::before { background: var(--amber); }
 main { display: flex; flex-direction: column; min-width: 0; min-height: 0; margin: .625rem .625rem .625rem 0; border-radius: var(--r4); background: var(--sheet); box-shadow: var(--lift); overflow: hidden; }
 .notice { display: flex; align-items: center; gap: .75rem; padding: .625rem .75rem .625rem 1.5rem; min-height: 3.375rem; background: var(--amber-tint); color: var(--amber-ink); }
+.notice.narrow { display: none; }
 .notice p { min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
 .notice .btn { background: none; border-color: currentColor; color: inherit; }
 
@@ -328,6 +329,7 @@ dialog input[type=text] { width: 100%; }
 @media (max-width: 68rem) {
   .shell { grid-template-columns: 4rem minmax(0, 1fr); }
   .side { padding-inline: .5rem; }
+  .notice.narrow { display: flex; }
   .brand { padding-inline: .5625rem; }
   .brand span, .nav button > span:not(.pill), .health > :not(b) { display: none; }
   .nav button { position: relative; justify-content: center; }
@@ -340,8 +342,10 @@ dialog input[type=text] { width: 100%; }
   .field { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; }
   .field > div:first-child { flex: 1 1 11rem; }
   .field form { flex: 1 0 100%; }
-  .styles.three { grid-template-columns: 1fr 1fr; }
-  .who a span { display: none; }
+  .styles.three { grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); }
+  .who a span, .thread-top a span { display: none; }
+  .thread-top { flex-wrap: wrap; }
+  .thread-top b { flex: none; max-width: 70%; }
   .field form input { flex: 1; min-width: 0; }
   .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .side { flex-direction: row; align-items: center; gap: .5rem; padding: .5rem .75rem; }

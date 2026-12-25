@@ -30,14 +30,14 @@ var defaultWakeWords = []string{"@autopilot"}
 func validateWakeWord(w string) error {
 	switch {
 	case w == "":
-		return errors.New("a wake word cannot be empty")
+		return errors.New(T("web.err.wakeEmpty"))
 	case strings.IndexFunc(w, unicode.IsSpace) >= 0:
-		return fmt.Errorf("a wake word cannot contain spaces: %q", w)
+		return errors.New(T("web.err.wakeSpace", w))
 	case strings.ContainsAny(w, "<>&"):
 		// Slack escapes them in message text (&lt; &gt; &amp;), so such a word could never match.
-		return fmt.Errorf("a wake word cannot contain <, > or &: %q", w)
+		return errors.New(T("web.err.wakeChars", w))
 	case utf8.RuneCountInString(w) > maxWakeWordRunes:
-		return fmt.Errorf("a wake word can be at most %d characters: %q", maxWakeWordRunes, w)
+		return errors.New(T("web.err.wakeLong", maxWakeWordRunes, w))
 	}
 	return nil
 }
@@ -90,7 +90,7 @@ func (s *Store) AddWakeWord(w string) error {
 	}
 	return s.changeWakeWords(func(words []string) ([]string, error) {
 		if i := wakeIndex(words, w); i >= 0 {
-			return nil, fmt.Errorf("wake word %q is already in the list", words[i])
+			return nil, errors.New(T("web.err.wakeDup", words[i]))
 		}
 		return append(words, w), nil
 	})

@@ -151,6 +151,9 @@ func (ws *webServer) routes(mux *http.ServeMux) {
 
 // answer writes v, or err: a refused change is a conflict the page explains, not a server fault.
 func (ws *webServer) answer(w http.ResponseWriter, v any, err error) {
+	if errors.Is(err, errDraftNotPending) || errors.Is(err, errTaskDraftNotPending) {
+		err = errors.New(T("web.err.notPending"))
+	}
 	if err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -288,7 +291,7 @@ func (ws *webServer) handleDraftAction(w http.ResponseWriter, r *http.Request) {
 	case "hold":
 		var found bool
 		if found, _, err = ws.store.CancelAutoSend(id); err == nil && !found {
-			err = fmt.Errorf("draft is not pending or does not exist: %s", id)
+			err = fmt.Errorf("%w: %s", errDraftNotPending, id)
 		}
 	case "skip":
 		err = ws.store.MarkSkipped(id)

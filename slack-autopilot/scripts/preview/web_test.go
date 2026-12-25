@@ -645,3 +645,25 @@ func TestWebPageTextExists(t *testing.T) {
 		}
 	}
 }
+
+func TestWebRefusalsUseTheSavedLanguage(t *testing.T) {
+	w := newWebTest(t)
+	useLanguage(t, w.store, "zh-Hans")
+	d := w.draft("hello")
+	w.call("POST", "drafts/"+d.ID+"/skip", map[string]any{}, 200)
+	alerts := w.state().Settings.Alerts
+	alerts.Scheduled, alerts.Days = true, nil
+	for _, c := range []struct {
+		method, path, want string
+		body               any
+	}{
+		{"POST", "drafts/" + d.ID + "/skip", "已经发送、跳过或删除", map[string]any{}},
+		{"POST", "drafts/" + d.ID + "/task", "已经发送、跳过或删除", map[string]any{}},
+		{"PUT", "settings", "请至少选择一天", map[string]any{"alerts": alerts}},
+		{"POST", "wake", "不能包含空格", map[string]any{"word": "two words"}},
+	} {
+		if got := w.call(c.method, c.path, c.body, 409); !strings.Contains(got, c.want) {
+			t.Errorf("%s %s answered %s, want %q in it", c.method, c.path, got, c.want)
+		}
+	}
+}
