@@ -62,6 +62,7 @@ type webSettings struct {
 	GroupMode       string         `json:"group_mode"`
 	Alerts          alertSettings  `json:"alerts"`
 	Look            webLook        `json:"look"`
+	Domain          webDomain      `json:"domain"`
 }
 
 type webState struct {
@@ -93,7 +94,9 @@ func (ws *webServer) routes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("GET /api/text", func(w http.ResponseWriter, _ *http.Request) {
 		_ = applyStoredLanguage(ws.store)
-		writeJSON(w, webTexts())
+		out := webTexts()
+		out["command"] = ws.openCommand()
+		writeJSON(w, out)
 	})
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, _ *http.Request) {
 		state, err := ws.state(time.Now())
@@ -117,6 +120,7 @@ func (ws *webServer) routes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("POST /api/drafts/{id}/{action}", ws.handleDraftAction)
 	mux.HandleFunc("PUT /api/settings", ws.handleSettings)
+	mux.HandleFunc("PUT /api/domain", ws.handleDomain)
 	mux.HandleFunc("POST /api/rules", ws.handleRules)
 	mux.HandleFunc("DELETE /api/rules", ws.handleRules)
 	mux.HandleFunc("POST /api/wake", ws.handleWake)
@@ -202,7 +206,7 @@ func (ws *webServer) state(now time.Time) (webState, error) {
 }
 
 func (ws *webServer) settings() (webSettings, error) {
-	var out webSettings
+	out := webSettings{Domain: ws.currentDomain()}
 	s := ws.store
 	var err error
 	if out.Language, err = s.Language(); err != nil {

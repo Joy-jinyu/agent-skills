@@ -43,6 +43,7 @@ const (
 	webStartWait   = 8 * time.Second
 	webLockWait    = 5 * time.Second // longer than alertStopWait: a stopping server keeps the lock that long
 	alertStopWait  = 3 * time.Second
+	webHeaderWait  = 5 * time.Second
 
 	stateWebAutoOpen = "web_auto_open"
 	// scriptsDirEnv is set by autopilot.sh; the server needs it to run notifier.sh.
@@ -57,6 +58,13 @@ type webInfo struct {
 	Port  int    `json:"port"`
 	Token string `json:"token"`
 	Build string `json:"build"` // see buildID
+	ID    string `json:"id"`    // names this run to answersAt; not a secret
+
+	// See web_domain.go.
+	Domain      string `json:"domain,omitempty"`
+	DomainURL   string `json:"domain_url,omitempty"`
+	DomainToken string `json:"domain_token,omitempty"`
+	HoldsPort80 bool   `json:"holds_port80,omitempty"`
 }
 
 // buildID tells one build of this binary from another, so `web start` replaces a server left from an older one.
@@ -180,7 +188,7 @@ func openWebPage(root, view string) error {
 	if err := info.call("POST", "code", &c); err != nil {
 		return err
 	}
-	return openURL(info.url() + "#code=" + c.Code + "&view=" + view)
+	return openURL(info.pageURL() + "#code=" + c.Code + "&view=" + view)
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
@@ -334,14 +342,14 @@ func runWebCLI(root string, args []string) int {
 	if *jsonFlag {
 		out := map[string]any{"running": ok, "auto_open": autoOpen}
 		if ok {
-			out["url"], out["pid"] = info.url(), info.PID
+			out["url"], out["pid"] = info.pageURL(), info.PID
 		}
 		raw, _ := json.Marshal(out)
 		fmt.Println(string(raw))
 		return 0
 	}
 	if ok {
-		fmt.Println(T("cli.web.running", info.url()))
+		fmt.Println(T("cli.web.running", info.pageURL()))
 	} else {
 		fmt.Println(T("cli.web.stopped"))
 	}
@@ -359,8 +367,15 @@ type webServer struct {
 	// stopping makes ping fail, so that nobody takes a server that is about to exit for a running one.
 	stopping atomic.Bool
 
-	mu    sync.Mutex
-	codes map[string]time.Time
+	domainMu sync.Mutex // held while the name or port 80 changes; guards httpLn and httpSrv
+	httpPort int        // webHTTPPort, but for tests
+	httpLn   net.Listener
+	httpSrv  *http.Server
+
+	mu     sync.Mutex // guards the fields below and info's Domain fields
+	name   string     // the accepted name; domain follows once it is known what came of it
+	domain webDomain
+	codes  map[string]time.Time
 	// Slack facts asked for once: the workspace URL (for links) and the directory (for pickers).
 	workspace string
 	team      string
@@ -369,7 +384,7 @@ type webServer struct {
 
 func newWebServer(store *Store, root, scripts string, info webInfo, quit func()) *webServer {
 	ws := &webServer{store: store, root: root, scripts: scripts, info: info, host: fmt.Sprintf("127.0.0.1:%d", info.Port),
-		quit: quit, codes: map[string]time.Time{}, directory: map[string]directoryCache{}}
+		quit: quit, httpPort: webHTTPPort, codes: map[string]time.Time{}, directory: map[string]directoryCache{}}
 	ws.alerts = newAlerter(store, root, scripts, func(m Message) (string, string) { return ws.appLink(m), ws.permalink(m) })
 	return ws
 }
@@ -428,11 +443,8 @@ func serveWeb(root string, port int) error {
 			return err
 		}
 	}
-	raw, err := json.Marshal(info)
-	if err != nil {
-		return err
-	}
-	if err := writeFileAtomic(filepath.Join(root, webFileName), raw); err != nil {
+	info.DomainToken = "" // port 80 was free while no server ran
+	if info.ID, err = randomHex(8); err != nil {
 		return err
 	}
 	store, err := openCLIStore(root)
@@ -451,9 +463,13 @@ func serveWeb(root string, port int) error {
 	go ws.loadWorkspace()
 	alertsDone := make(chan struct{})
 	go func() { defer close(alertsDone); ws.alerts.run(stop) }()
-	srv := &http.Server{Handler: ws.handler(), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: ws.handler(), ReadHeaderTimeout: webHeaderWait}
 	go func() {
 		<-stop
+		// First, so that port 80 is free once the server counts as stopped.
+		ws.domainMu.Lock()
+		ws.releaseHTTPPort()
+		ws.domainMu.Unlock()
 		ws.stopping.Store(true)
 		// Let the answer to the shutdown request go out.
 		time.Sleep(100 * time.Millisecond)
@@ -465,7 +481,27 @@ func serveWeb(root string, port int) error {
 		}
 		_ = srv.Close()
 	}()
-	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	// Writes web.json, which tells the commands that the server is ready.
+	if err := ws.startDomain(); err != nil {
+		return err
+	}
+	go func() {
+		tick := time.NewTicker(webDomainCheck)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				if err := ws.recheckDomain(); err != nil {
+					fmt.Fprintln(os.Stderr, "custom domain:", err)
+				}
+			}
+		}
+	}()
+	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
@@ -491,13 +527,15 @@ func (ws *webServer) handler() http.Handler {
 		})
 	}
 	mux.HandleFunc("POST /api/session", ws.handleSession)
+	mux.HandleFunc("GET /api/hello", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, ws.info.ID) })
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get(webTokenHeader)), []byte(ws.info.Token)) != 1 {
+		token, ok := ws.tokenFor(r.Host)
+		if !ok || token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get(webTokenHeader)), []byte(token)) != 1 {
 			// The command that opens a signed-in page; only this origin can read the answer.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "not signed in",
-				"command": "bash " + shellQuote(filepath.Join(ws.scripts, "autopilot.sh")) + " web open"})
+				"command": ws.openCommand()})
 			return
 		}
 		api.ServeHTTP(w, r)
@@ -508,14 +546,19 @@ func (ws *webServer) handler() http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cache-Control", "no-store")
-		// Only the literal address: a site that rebinds its own name to 127.0.0.1 is refused.
-		if r.Host != ws.host {
+		// Only the literal address and the user's own name: a site that rebinds its name to 127.0.0.1 is refused.
+		if _, ok := ws.tokenFor(r.Host); !ok {
 			writeError(w, http.StatusForbidden, errors.New("wrong host"))
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, webBodyMax)
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// openCommand is what a page that is not signed in tells the user to run.
+func (ws *webServer) openCommand() string {
+	return "bash " + shellQuote(filepath.Join(ws.scripts, "autopilot.sh")) + " web open"
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -565,7 +608,8 @@ func (ws *webServer) handleSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, errors.New("this sign-in link was used or has expired"))
 		return
 	}
-	writeJSON(w, map[string]string{"token": ws.info.Token})
+	token, _ := ws.tokenFor(r.Host)
+	writeJSON(w, map[string]string{"token": token})
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, out any) bool {

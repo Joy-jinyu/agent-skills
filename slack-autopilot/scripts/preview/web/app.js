@@ -129,6 +129,9 @@ async function api(method, path, body) {
     headers: { "X-Autopilot-Token": token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  // The console no longer has this address: its name was changed in another tab.
+  // Text being typed stays on screen.
+  if (res.status === 403 && !dirty() && rulesText === null) throw new SignedOut();
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
     signInCommand = data.command;
@@ -194,7 +197,7 @@ function region(el, key, build) {
   const now = was?.dataset.focus && el.querySelector(`[data-focus="${CSS.escape(was.dataset.focus)}"]`);
   if (!now) return;
   now.focus({ preventScroll: true });
-  if (now.matches("textarea")) { now.setSelectionRange(from, to); now.scrollTop = scrollTop; }
+  if (now.matches("textarea, input[type=text]")) { now.setSelectionRange(from, to); now.scrollTop = scrollTop; }
 }
 
 let parts = null;
@@ -685,7 +688,7 @@ const SECTIONS = {
   auto: { title: "web.set.auto", key: (s) => [s.autosend_enabled, s.autosend_delay, s.rules], draw: drawAutosend },
   wake: { title: "web.set.wake", key: (s) => s.wake_words, draw: drawWake },
   local: { title: "web.set.local", key: () => [localRules, newerRules], draw: drawLocalRules },
-  general: { title: "web.set.general", key: (s) => [s.auto_open, s.theme, s.group_mode, s.look], draw: drawGeneral },
+  general: { title: "web.set.general", key: (s) => [s.auto_open, s.theme, s.group_mode, s.look, s.domain], draw: drawGeneral },
 };
 
 function renderSettings() {
@@ -721,6 +724,58 @@ const swatch = (s) => (a) => {
   return h("label", { title: name }, h("input", { type: "radio", name: "accent", "data-focus": "accent-" + a.name, "aria-label": name, checked: s.look.accent.name === a.name, onchange: () => saveSettings({ accent: a.name }) }), dot);
 };
 
+let domainText = null; // the name being typed; null: as saved
+// saveDomain sends the changed fields, one save after another.
+const saveDomain = (patch) => {
+  const save = () => state && putDomain({ ...state.settings.domain, ...patch });
+  return (saving = saving.then(save, save));
+};
+
+async function putDomain({ name, use_port80 }) {
+  try {
+    // The page may have to move to another address, where what is being typed is lost.
+    if (location.hostname === state.settings.domain.name && (dirty() || rulesText !== null)) throw new Error(t("web.unsaved"));
+    const out = await api("PUT", "domain", { name, use_port80 });
+    if (domainText === name) domainText = null;
+    // This page is no longer served where it is: go on at the new address.
+    if (out.open) {
+      location.assign(out.open);
+      if (out.open.startsWith(location.origin + "/")) location.reload(); // only the part after # changed
+      return;
+    }
+  } catch (err) {
+    if (err instanceof SignedOut) return gate();
+    toast(err.message);
+  }
+  drawn.delete(parts?.main);
+  await refresh();
+}
+
+async function openDomain(url) {
+  try {
+    const { code } = await api("POST", "code");
+    location.assign(`${url}#code=${code}&view=settings&section=general`);
+  } catch (err) { toast(err.message); }
+}
+
+function drawDomain(d) {
+  const input = h("input", { type: "text", "data-focus": "domain", value: domainText ?? d.name, placeholder: "slack.localhost", "aria-label": t("web.set.domain"), autocomplete: "off", autocapitalize: "off", spellcheck: false, maxLength: 253,
+    oninput: () => { domainText = input.value; sync(); } });
+  const save = h("button", { type: "submit", class: "btn" }, t("web.save"));
+  const sync = () => { save.disabled = input.value.trim() === d.name; };
+  sync();
+  const again = h("button", { type: "button", class: "btn", "data-focus": "domain-check", onclick: () => saveDomain({}) }, t("web.set.domainCheck"));
+  // A proxy on port 80 can make the bare name work without this server holding the port.
+  const blocked = d.url !== `http://${d.name}/` && (d.port80 === "busy" || d.port80 === "denied") ? d.port80 : "";
+  const elsewhere = d.url && d.url !== location.origin + "/";
+  return card(
+    field(t("web.set.domain"), t("web.set.domainHelp"), h("form", { class: "inline", onsubmit: (e) => { e.preventDefault(); saveDomain({ name: input.value }); } }, input, save)),
+    d.url && field(t("web.set.domainWorks", d.url), "", elsewhere ? h("button", { type: "button", class: "btn", "data-focus": "domain-open", onclick: () => openDomain(d.url) }, icon("out"), t("web.set.domainOpen")) : h("span")),
+    d.name && !d.url && h("div", { class: "group" }, h("p", {}, t(d.fix ? "web.set.domainFix" : "web.set.domainTaken", d.name)), d.fix && h("code", { class: "command" }, d.fix), h("div", {}, again)),
+    d.name && field(t("web.set.port80"), blocked === "busy" ? t("web.set.port80Busy") : blocked ? t("web.set.port80Denied") : t("web.set.port80Help"),
+      h("div", { class: "inline" }, blocked === "busy" && d.url && again, toggle("port80", d.use_port80, (on) => saveDomain({ use_port80: on })))));
+}
+
 function drawGeneral(s) {
   return [
     lead(t("web.set.general"), ""),
@@ -731,6 +786,7 @@ function drawGeneral(s) {
     card(
       field(t("web.set.language"), t("web.set.languageHelp"), select("language", s.language, choices.languages, async (v) => { await api("PUT", "settings", { language: v }).catch((e) => toast(e.message)); await loadText(); await refresh(); })),
       field(t("web.set.autoOpen"), t("web.set.autoOpenHelp"), toggle("auto-open", s.auto_open, (on) => saveSettings({ auto_open: on })))),
+    drawDomain(s.domain),
     card(
       field(t("web.set.termTheme"), "", select("theme", s.theme, [["", t("web.set.themeAuto")], ...choices.themes.map((n) => [n, t("theme." + n)])], (v) => saveSettings({ theme: v }))),
       field(t("web.set.termGroup"), "", select("group", s.group_mode, choices.groups.map((n) => [n, t("group." + n)]), (v) => saveSettings({ group_mode: v })))),
@@ -878,6 +934,7 @@ async function loadText() {
   const out = await api("GET", "text");
   words = out.text;
   choices = out;
+  signInCommand = out.command;
 }
 
 let refreshing = null;
@@ -906,6 +963,7 @@ async function start() {
   const link = new URLSearchParams(location.hash.slice(1));
   if (location.hash) history.replaceState(null, "", location.pathname);
   if (["drafts", "messages", "settings"].includes(link.get("view"))) ui.view = link.get("view");
+  if (Object.hasOwn(SECTIONS, link.get("section"))) ui.section = link.get("section");
   if (link.get("code")) {
     const res = await fetch("/api/session", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: link.get("code") }) });
     if (res.ok) {
