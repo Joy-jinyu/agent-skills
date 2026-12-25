@@ -94,7 +94,7 @@ func (s *Store) refuseInFlight(id string) error {
 	}
 	now := time.Now()
 	if d.Status == "sending" && !sendingStuck(d, now) {
-		return stillSendingError(d, now)
+		return draftRefusal{stillSendingError(d, now)}
 	}
 	return nil
 }

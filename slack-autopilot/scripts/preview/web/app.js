@@ -252,8 +252,9 @@ let composing = null, pressedUntil = 0;
 let enterFrom = null;
 addEventListener("keydown", (e) => {
   if (e.key !== "Enter") return;
-  if (!e.repeat) enterFrom = e.target;
-  else if (e.target !== enterFrom || !e.target.matches("textarea")) e.preventDefault();
+  const on = e.target.dataset?.focus || e.target; // a redraw may have replaced the element
+  if (!e.repeat) enterFrom = on;
+  else if (on !== enterFrom || !e.target.matches("textarea")) e.preventDefault();
 }, true);
 addEventListener("compositionstart", (e) => { composing = e.target; });
 // Later, because some browsers report the composed text only after this event.

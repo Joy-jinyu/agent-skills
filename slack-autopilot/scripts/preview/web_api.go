@@ -267,7 +267,7 @@ func (ws *webServer) handleEdit(w http.ResponseWriter, r *http.Request) {
 		if d.Status == "skipped" && d.SupersededBy != "" {
 			d, err = ws.store.AddEditedCopy(d)
 		} else {
-			err = ws.explain(d.ID, d.Status, ws.store.UpdateDraftFrom(d, in.Base))
+			err = ws.explain(d.ID, ws.store.UpdateDraftFrom(d, in.Base))
 		}
 	}
 	ws.answer(w, map[string]string{"id": d.ID}, err)
@@ -284,7 +284,6 @@ func (ws *webServer) handleDraftAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	before, _ := ws.store.GetDraft(id) // a missing draft is the action's error
 	var err error
 	switch action := r.PathValue("action"); action {
 	case "send":
@@ -313,28 +312,18 @@ func (ws *webServer) handleDraftAction(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, fmt.Errorf("unknown action %q", action))
 		return
 	}
-	ws.answer(w, struct{}{}, ws.explain(id, before.Status, err))
+	ws.answer(w, struct{}{}, ws.explain(id, err))
 }
 
-// explain puts err in the page's language when the draft had left Pending: status is the one it had before the change.
-func (ws *webServer) explain(id, status string, err error) error {
-	if err == nil {
-		return nil
+// explain puts a refusal in the page's language when the draft had left Pending; other errors stay as they are.
+func (ws *webServer) explain(id string, err error) error {
+	if !errors.Is(err, errDraftNotPending) && !errors.Is(err, errTaskDraftNotPending) {
+		return err
 	}
-	notPending := errors.Is(err, errDraftNotPending) || errors.Is(err, errTaskDraftNotPending)
-	if notPending {
-		// It may have left between the two reads.
-		if d, e := ws.store.GetDraft(id); e == nil {
-			status = d.Status
-		}
-	}
-	switch {
-	case status == "sending":
+	if d, e := ws.store.GetDraft(id); e == nil && d.Status == "sending" {
 		return errors.New(T("web.err.sending"))
-	case notPending || status == "sent" || status == "skipped":
-		return errors.New(T("web.err.notPending"))
 	}
-	return err
+	return errors.New(T("web.err.notPending"))
 }
 
 // handleSettings changes the settings present in the body and answers with all of them.

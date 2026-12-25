@@ -678,4 +678,16 @@ func TestWebRefusalsUseTheSavedLanguage(t *testing.T) {
 	if got := w.call("PUT", "drafts/"+d.ID, map[string]any{"base": d.Body, "body": "new"}, 409); !strings.Contains(got, "正在发送") {
 		t.Errorf("saving a draft being sent answered %s", got)
 	}
+	// Any other failure keeps its own words, even while the draft is marked as being sent.
+	if _, err := w.store.db.Exec(`UPDATE drafts SET claimed_at = '2020-01-01T00:00:00Z' WHERE id = ?`, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.store.db.Exec(`CREATE TRIGGER broken BEFORE UPDATE ON drafts BEGIN SELECT RAISE(ABORT, 'disk trouble'); END`); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"skip", "release"} {
+		if got := w.call("POST", "drafts/"+d.ID+"/"+action, map[string]any{}, 409); !strings.Contains(got, "disk trouble") {
+			t.Errorf("a failed %s answered %s", action, got)
+		}
+	}
 }

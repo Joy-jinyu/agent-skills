@@ -773,6 +773,11 @@ func (s *Store) UpdateDraft(d Draft) error { return s.updateDraft(d, nil) }
 // errChangedMeanwhile refuses a change based on a text that is no longer the draft's.
 var errDraftNotPending = errors.New("draft is not pending or does not exist")
 
+// draftRefusal is an error with its own words that still counts as errDraftNotPending.
+type draftRefusal struct{ error }
+
+func (draftRefusal) Is(target error) bool { return target == errDraftNotPending }
+
 var errChangedMeanwhile = errors.New("changed meanwhile")
 
 // UpdateDraftFrom is UpdateDraft for an edit that started from the body base; it fails with errChangedMeanwhile when
@@ -805,7 +810,7 @@ func (s *Store) updateDraft(d Draft, base *string) error {
 		if status == "pending" {
 			return errChangedMeanwhile
 		}
-		return fmt.Errorf("draft is %s, already sent or handled, not changed: %s", status, d.ID)
+		return draftRefusal{fmt.Errorf("draft is %s, already sent or handled, not changed: %s", status, d.ID)}
 	}
 	return nil
 }
@@ -896,7 +901,7 @@ func (s *Store) sendDraft(id string, shown *shownDraft) (Draft, error) {
 		return Draft{}, fmt.Errorf("draft %s not found: %w", id, err)
 	}
 	if d.Status != "pending" {
-		return Draft{}, fmt.Errorf("draft %s is %s, cannot send", d.ID, d.Status)
+		return Draft{}, draftRefusal{fmt.Errorf("draft %s is %s, cannot send", d.ID, d.Status)}
 	}
 	if err := checkSendable(d); err != nil {
 		return Draft{}, err
@@ -906,7 +911,7 @@ func (s *Store) sendDraft(id string, shown *shownDraft) (Draft, error) {
 		return Draft{}, err
 	}
 	if token == "" {
-		return Draft{}, fmt.Errorf("draft %s is already being sent or was handled", d.ID)
+		return Draft{}, draftRefusal{fmt.Errorf("draft %s is already being sent or was handled", d.ID)}
 	}
 	// Post the text as stored at claim time; an edit between the first read and the claim must not be lost.
 	if d, err = s.GetDraft(d.ID); err != nil {
