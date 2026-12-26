@@ -80,10 +80,10 @@ func (a alertSettings) validate() error {
 		}
 	}
 	if a.Scheduled && len(a.Days) == 0 {
-		return errors.New("pick at least one day")
+		return errors.New(T("web.err.days"))
 	}
 	if a.Scheduled && a.From == a.To {
-		return errors.New("the start and end time are the same")
+		return errors.New(T("web.err.hours"))
 	}
 	return nil
 }

@@ -11,7 +11,7 @@ let token = localStorage.getItem(TOKEN_KEY) || "";
 let words = {};
 let choices = { languages: [], themes: [], groups: [], appearances: [], accents: [], designs: [] };
 let state = null;
-let offline = false;
+let offline = ""; // why the state could not be read
 let localRules = null;
 let permission = null;
 const ui = { view: "drafts", box: "pending", query: "", draft: "", at: 0, messages: "unread", section: "alerts" };
@@ -121,20 +121,24 @@ function toast(text) {
 
 class SignedOut extends Error {}
 class Changed extends Error {}
+class NoAnswer extends Error {}
 let signInCommand = "";
+let leaving = false; // a change that takes an unsaved edit away is under way
 
 async function api(method, path, body) {
   const res = await fetch("/api/" + path, {
     method,
     headers: { "X-Autopilot-Token": token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
     body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  }).catch(() => { throw new NoAnswer(t("web.err.noAnswer")); });
   // The console no longer has this address: its name was changed in another tab.
   // Text being typed stays on screen.
-  if (res.status === 403 && !dirty() && rulesText === null) throw new SignedOut();
+  const typing = dirty() || rulesText !== null || leaving;
+  if (res.status === 403 && !typing) throw new SignedOut();
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
     signInCommand = data.command;
+    if (typing) throw new Error(t("web.err.signedOut", signInCommand));
     throw new SignedOut();
   }
   if (data.error === "changed meanwhile") throw new Changed(t("web.err.changed"));
@@ -173,8 +177,10 @@ const saveAlerts = (patch) => {
 // actLeavingEdit is act for a change that takes the draft being edited away; the edit comes back when it fails.
 async function actLeavingEdit(method, path) {
   const before = { edit, shown };
+  leaving = dirty();
   edit = NO_EDIT;
   const out = await act(method, path);
+  leaving = false;
   if (!out && !dirty()) {
     ({ edit, shown } = before);
     drawn.delete(parts?.detail);
@@ -195,7 +201,11 @@ function region(el, key, build) {
   el.replaceChildren(...[build()].flat().filter(Boolean));
   drawn.set(el, k);
   const now = was?.dataset.focus && el.querySelector(`[data-focus="${CSS.escape(was.dataset.focus)}"]`);
-  if (!now) return;
+  if (!now) {
+    // What had the focus is gone: Tab goes on from here instead of from the top of the page.
+    if (was) { el.tabIndex = -1; el.focus({ preventScroll: true }); }
+    return;
+  }
   now.focus({ preventScroll: true });
   if (now.matches("textarea, input[type=text]")) { now.setSelectionRange(from, to); now.scrollTop = scrollTop; }
 }
@@ -238,6 +248,14 @@ function applyLook(look) {
 // button is still down, so it waits. A press counts only briefly: a menu or a drag may never report its end.
 const PRESS_MS = 600;
 let composing = null, pressedUntil = 0;
+// A held Enter acts once: what it opened or moved the focus to must not get it too. Only text it began in goes on.
+let enterFrom = null;
+addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  const on = e.target.dataset?.focus || e.target; // a redraw may have replaced the element
+  if (!e.repeat) enterFrom = on;
+  else if (on !== enterFrom || !e.target.matches("textarea")) e.preventDefault();
+}, true);
 addEventListener("compositionstart", (e) => { composing = e.target; });
 // Later, because some browsers report the composed text only after this event.
 addEventListener("compositionend", () => { composing = null; setTimeout(render); });
@@ -251,7 +269,7 @@ function render() {
   document.documentElement.lang = state.settings.language;
   document.title = (state.unread + state.counts.pending ? `(${state.unread + state.counts.pending}) ` : "") + "Slack Autopilot";
   region(parts.side, [ui.view, state.counts.pending, state.unread, state.listener, state.nag_running, words["web.nav.drafts"]], drawSide);
-  region(parts.notice, [offline, state.alert_error, ui.view, state.settings.alerts.enabled, state.settings.language], drawNotice);
+  region(parts.notice, [offline, state.alert_error, ui.view, state.settings.alerts.enabled, state.listener, state.nag_running, state.settings.language], drawNotice);
   const layout = { drafts: "split", messages: "page", settings: "prefs" }[ui.view];
   if (parts.view !== ui.view) {
     parts.view = ui.view;
@@ -292,12 +310,15 @@ function drawSide() {
 }
 
 function drawNotice() {
-  if (offline) return h("div", { class: "notice", role: "alert" }, h("p", {}, t("web.offline")));
+  if (offline) return h("div", { class: "notice", role: "alert" }, h("p", {}, offline));
   if (state.alert_error) return h("div", { class: "notice", role: "alert" }, h("p", {}, t("web.alertFailed") + ": " + state.alert_error));
-  if (ui.view === "messages" && !state.settings.alerts.enabled) {
-    return h("div", { class: "notice" }, h("p", {}, t("web.alertsOff")), h("button", { class: "btn push", type: "button", onclick: () => { ui.section = "alerts"; go("settings"); } }, t("web.alertsSetUp")));
-  }
-  return null;
+  const l = state.listener;
+  // Where the side bar has no room for these words (app.css).
+  const stopped = l.grace ? null : l.state !== "connected" ? [t("settings.listener"), l.label, t("web.startHint")] : state.nag_running ? null : [t("web.nagStopped")];
+  return [
+    stopped && h("div", { class: "notice narrow" }, h("p", {}, stopped.join(" · "))),
+    ui.view === "messages" && !state.settings.alerts.enabled && h("div", { class: "notice" }, h("p", {}, t("web.alertsOff")), h("button", { class: "btn push", type: "button", "data-focus": "alerts-setup", onclick: () => { ui.section = "alerts"; go("settings"); } }, t("web.alertsSetUp"))),
+  ];
 }
 
 // ---- Drafts ----
@@ -324,6 +345,7 @@ function selectBox(box) {
   ui.box = box;
   ui.draft = "";
   render();
+  parts.rows.parentElement.scrollTop = 0;
 }
 
 // duration reads as the current language writes it: "4 min 53 sec", "4分钟53秒".
@@ -334,13 +356,14 @@ function duration(sec) {
   return both.join(/^(zh|ja)/.test(lang) ? "" : " ");
 }
 
-const shortDate = (s) => {
-  // "2006-01-02 15:04", local time: only the clock for today.
-  const [day, clock = ""] = (s || "").split(/[ T]/);
-  const now = new Date();
-  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-  return day === today ? clock.slice(0, 5) : `${day.slice(5)} ${clock.slice(0, 5)}`;
-};
+// shortTime is only the clock for today, with the date before it otherwise.
+function shortTime(at) {
+  if (Number.isNaN(at.getTime())) return "";
+  const day = at.toDateString() === new Date().toDateString() ? {} : { month: "numeric", day: "numeric" };
+  return at.toLocaleString(state.settings.language, { ...day, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+}
+// shortDate reads "2006-01-02 15:04", local time.
+const shortDate = (s) => shortTime(new Date((s || "").replace(" ", "T")));
 
 // countdown says when the draft goes out, or that nothing is running that would send it.
 const countdown = (d) => (state.nag_running ? t("web.autoIn", duration(d.seconds_left)) : t("web.autoStopped"));
@@ -348,7 +371,7 @@ const countdown = (d) => (state.nag_running ? t("web.autoIn", duration(d.seconds
 function draftBadge(d) {
   if (d.status === "sending") return h("span", { class: "tag" + (d.sending_stuck ? "" : " calm") }, t(d.sending_stuck ? "web.stuck" : "web.sending"));
   if (d.task_active) return h("span", { class: "tag calm" }, t("web.taskActive"));
-  if (d.seconds_left !== null) return h("span", { class: "tag num" }, countdown(d));
+  if (d.seconds_left !== null) return h("span", { class: "tag num", "data-left": d.id }, countdown(d));
   if (d.superseded_by) return h("span", { class: "tag calm" }, t("web.superseded"));
   return null;
 }
@@ -360,7 +383,12 @@ function renderDrafts() {
 
   if (!parts.rows?.isConnected) {
     parts.tabs = h("div", { class: "seg", role: "group" });
-    parts.rows = h("div", { class: "rows" });
+    parts.rows = h("div", { class: "rows", onkeydown: (e) => {
+      const { nextElementSibling: ArrowDown, previousElementSibling: ArrowUp } = e.target;
+      const { firstElementChild: Home, lastElementChild: End } = parts.rows;
+      const keys = { ArrowDown, ArrowUp, Home, End };
+      if (e.key in keys) { e.preventDefault(); keys[e.key]?.focus(); }
+    } });
     parts.search = h("input", { type: "search", value: ui.query, oninput: (e) => { ui.query = e.target.value; render(); } });
     parts.list.replaceChildren(h("div", { class: "list-head" }, parts.tabs, h("div", { class: "find" }, icon("search"), parts.search)), h("div", { class: "scroll" }, parts.rows));
   }
@@ -369,13 +397,17 @@ function renderDrafts() {
   region(parts.tabs, [ui.box, state.counts, state.settings.language], () => ["pending", "sent", "skipped"].map((box) =>
     h("button", { type: "button", "data-focus": "box-" + box, "aria-pressed": String(ui.box === box), onclick: () => selectBox(box) },
       t("box." + box), state.counts[box] > 0 && h("span", { class: "pill" + (box === "pending" ? "" : " dim") }, state.counts[box]))));
-  region(parts.rows, [ui.draft, ui.box, ui.query, drafts.map((d) => [d.id, d.meta.to, d.place, d.status, d.seconds_left, d.task_active, d.sending_stuck, d.question, d.body]), state.nag_running, state.settings.language], () =>
+  // Tab stops once in the list, at the draft on screen; the arrow keys move inside it.
+  const current = drafts.some((d) => d.id === ui.draft) ? ui.draft : drafts[0]?.id;
+  region(parts.rows, [ui.draft, ui.box, ui.query, drafts.map((d) => [d.id, d.meta.to, d.place, d.status, d.seconds_left !== null, d.superseded_by, d.task_active, d.sending_stuck, d.question, d.body]), new Date().toDateString(), state.settings.language], () =>
     drafts.length === 0 ? ui.query && h("p", { class: "none" }, t("web.noMatch")) : drafts.map((d) =>
-      h("button", { type: "button", class: "row", "data-focus": "draft-" + d.id, "aria-current": String(d.id === ui.draft), onclick: () => selectDraft(d.id) },
+      h("button", { type: "button", class: "row", tabIndex: d.id === current ? 0 : -1, "data-focus": "draft-" + d.id, "aria-current": String(d.id === ui.draft), onclick: () => selectDraft(d.id) },
         avatar(d.meta.to || d.topic),
         h("span", { class: "row-in" },
-          h("span", { class: "row-top" }, h("b", { class: "clip" }, d.meta.to || d.topic), h("span", { class: "muted small clip" }, d.place), h("span", { class: "muted small num push" }, shortDate(d.meta.created))),
+          h("span", { class: "row-top" }, h("b", { class: "clip", title: d.meta.to || d.topic }, d.meta.to || d.topic), h("span", { class: "muted small clip", title: d.place }, d.place), h("span", { class: "muted small num push" }, shortDate(d.sent_at || d.meta.created))),
           h("span", { class: "row-text" }, d.question_plain || d.body_plain), draftBadge(d)))));
+
+  for (const el of parts.rows.querySelectorAll("[data-left]")) el.textContent = countdown(drafts.find((d) => d.id === el.dataset.left));
 
   const listed = state.drafts.find((x) => x.id === ui.draft);
   // An unsaved edit stays on screen even when its draft is gone.
@@ -387,8 +419,9 @@ function renderDrafts() {
     shown = null;
     const first = ui.box === "pending" && !ui.query && state.counts.pending === 0;
     return region(parts.detail, ["empty", first, ui.box, state.settings.language], () => h("div", { class: "empty" },
-      first ? [h("span", { class: "seal" }, icon("check")), h("h2", {}, t("web.noDrafts")), h("p", {}, t("web.noDraftsHelp"))] : h("p", {}, t(state.drafts.some((x) => inBox(x, ui.box)) ? "web.pickDraft" : "web.noneHere"))));
+      first ? [h("span", { class: "seal" }, icon("check")), h("h2", {}, t("web.noDrafts")), h("p", {}, t("web.noDraftsHelp"))] : h("p", {}, t("web.noneHere"))));
   }
+  if (shown?.id !== d.id) parts.detail.scrollTop = 0;
   shown = d;
   ui.at = Math.max(0, drafts.findIndex((x) => x.id === d.id));
   const before = edit, to = d.meta.channel + " " + (d.meta.thread_ts ?? "");
@@ -417,7 +450,7 @@ function drawLeft(listed, drafts) {
       onkeydown: (e) => { if (e.repeat || e.metaKey || e.ctrlKey) e.preventDefault(); },
       onclick: () => { selectDraft(next.id); parts.detail.querySelector("textarea")?.focus({ preventScroll: true }); } }, t(newer ? "web.showNewer" : "web.next"))
       : h("p", {}, t(ui.box === "pending" ? "web.noDrafts" : "web.noneHere"))));
-  if (shown && document.activeElement === document.body) parts.detail.querySelector("button")?.focus({ preventScroll: true });
+  if (shown && [document.body, parts.detail, parts.rows].includes(document.activeElement)) parts.detail.querySelector("button")?.focus({ preventScroll: true });
   shown = null;
 }
 
@@ -443,7 +476,8 @@ function drawDraft(d, moved) {
     discard.hidden = !dirty();
     save.hidden = !dirty() || over;
     send.hidden = !pending && !d.superseded_by;
-    skip.hidden = task.hidden = dirty();
+    skip.hidden = dirty();
+    task.hidden = dirty() || d.task_active;
     for (const b of all) b.disabled = busy;
     send.disabled = busy || !edit.text.trim() || Date.now() < settledAt;
   };
@@ -451,6 +485,7 @@ function drawDraft(d, moved) {
   // run keeps the buttons off while a request is under way, so nothing is sent twice.
   async function run(work) {
     if (busy) return null;
+    const detail = parts.detail, inside = detail.contains(document.activeElement);
     busy = true;
     sync();
     try { return await work(); } finally {
@@ -458,6 +493,8 @@ function drawDraft(d, moved) {
       busy = false;
       drawn.delete(parts?.detail);
       render();
+      // The button that was pressed lost the focus while it was off. It goes to nothing a second Enter could press.
+      if (inside && document.activeElement === document.body) { detail.tabIndex = -1; detail.focus({ preventScroll: true }); }
     }
   }
   // store saves the edit and returns the saved text and the draft's id (a new one when a newer draft replaced this one
@@ -495,23 +532,24 @@ function drawDraft(d, moved) {
   const name = d.meta.to || d.topic;
   const when = shortDate(d.sent_at || d.meta.created);
   const why = (label, body) => body && h("div", {}, h("h3", {}, label), h("div", { class: "pre" }, linked(body)));
-  const link = /^https:\/\//.test(d.meta.source || "") && h("a", { class: "btn push", href: d.meta.source, target: "_blank", rel: "noreferrer noopener" }, icon("out"), t("web.openSlack"));
+  const link = /^https:\/\//.test(d.meta.source || "") && h("a", { class: "btn push", title: t("web.openSlack"), "aria-label": t("web.openSlack"), href: d.meta.source, target: "_blank", rel: "noreferrer noopener" }, icon("out"), h("span", {}, t("web.openSlack")));
   const remove = () => actLeavingEdit("DELETE", path);
   const bin = !(over && dirty()) && d.status !== "sending" && !d.task_active && h("button", { type: "button", class: "btn quiet icon" + (link ? "" : " push"), "aria-label": t("web.delete"), title: t("web.delete"),
     onclick: () => (pending ? dialog(t("web.deleteDraftTitle"), t("web.deleteDraftHelp"), "", t("web.delete"), remove, true) : remove()) }, icon("trash"));
   const compose = (editable || pending) && h("div", { class: "compose" },
     pending && d.seconds_left !== null && [h("div", { class: "clock" }, h("span", { class: "countdown num" }), h("button", { type: "button", class: "btn push", onclick: () => act("POST", path + "/hold", {}) }, t("web.autoHold"))), h("div", { class: "fuse" })],
-    h("div", { class: "compose-top" }, h("h3", {}, t("web.replyTo", name))),
+    h("div", { class: "compose-top" }, h("h3", { class: "clip", title: name }, t("web.replyTo", name))),
     text,
-    h("div", { class: "compose-foot" }, skip, task, discard, h("span", { class: "push" }), save, send));
+    h("div", { class: "compose-foot" }, skip, task, discard, h("div", { class: "inline push" }, save, send)));
   return h("div", { class: "talk" },
-    h("div", { class: "who" }, avatar(name, "big"), h("div", {}, h("h1", { class: "clip" }, name), h("p", { class: "muted num clip" }, [d.place, when].filter(Boolean).join(" · "))), link, bin),
+    h("div", { class: "who" }, avatar(name, "big"), h("div", {}, h("h1", { class: "clip", title: name }, name), h("p", { class: "muted num clip", title: d.place }, [d.place, when].filter(Boolean).join(" · "))), link, bin),
     over && dirty() && h("div", { class: "banner", role: "alert" }, t(d.status === "sent" ? "web.sentEdit" : "web.goneEdit")),
     d.superseded_by && h("div", { class: "banner calm" }, t("web.superseded")),
     d.status === "sending" && d.sending_stuck && h("div", { class: "banner" },
       h("div", {}, h("b", {}, t("web.stuck")), h("p", { class: "small" }, t("web.stuckHelp"))),
-      h("button", { type: "button", class: "btn push", onclick: () => act("POST", path + "/skip", {}) }, t("web.stuckPosted")),
-      h("button", { type: "button", class: "btn", onclick: () => act("POST", path + "/release", {}) }, t("web.stuckNotPosted"))),
+      h("div", { class: "inline push" },
+        h("button", { type: "button", class: "btn", onclick: () => act("POST", path + "/skip", {}) }, t("web.stuckPosted")),
+        h("button", { type: "button", class: "btn", onclick: () => act("POST", path + "/release", {}) }, t("web.stuckNotPosted")))),
     taskStrip(d, path),
     h("div", { class: "cols" },
       h("div", { class: "flow" },
@@ -550,11 +588,7 @@ function askTask(d) {
 
 // ---- Messages ----
 
-const slackTime = (ts) => {
-  const at = new Date(Number(ts) * 1000);
-  const sameDay = at.toDateString() === new Date().toDateString();
-  return at.toLocaleString(state.settings.language, sameDay ? { hour: "2-digit", minute: "2-digit" } : { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
-};
+const slackTime = (ts) => shortTime(new Date(Number(ts) * 1000));
 
 // conversations groups messages by where they were written, the newest conversation first, its lines in order.
 function conversations(list) {
@@ -564,23 +598,33 @@ function conversations(list) {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).unshift(m);
   }
-  return [...groups.values()];
+  return [...groups];
 }
 
 function renderMessages() {
   const list = state.messages.filter((m) => ui.messages === "all" || !m.read);
   region(parts.page, [ui.messages, list, state.unread, state.settings.language], () => {
     const tab = (id, label, n) => h("button", { type: "button", "data-focus": "msg-" + id, "aria-pressed": String(ui.messages === id), onclick: () => { ui.messages = id; render(); } }, label, n > 0 && h("span", { class: "pill" }, n));
-    const mark = (ids, read) => act("POST", "messages/read", { ids, read });
-    const remove = (ids) => act("DELETE", "messages", { ids });
+    // change goes on at the conversation that takes the place of one it took away: at the row itself, so a second Enter
+    // presses nothing.
+    const change = async (...request) => {
+      const rows = [...parts.page.querySelectorAll(".thread")], at = rows.findIndex((el) => el.contains(document.activeElement));
+      const near = at < 0 ? [] : [...rows.slice(at), ...rows.slice(0, at).reverse()].map((el) => el.dataset.key);
+      await act(...request);
+      if (![document.body, parts?.page].includes(document.activeElement)) return;
+      const left = new Map([...(parts?.page?.querySelectorAll(".thread") ?? [])].map((el) => [el.dataset.key, el]));
+      left.get(near.find((key) => left.has(key)))?.focus({ preventScroll: true });
+    };
+    const mark = (ids, read) => change("POST", "messages/read", { ids, read });
+    const remove = (ids) => change("DELETE", "messages", { ids });
     const bin = (ids, label) => h("button", { type: "button", class: "btn quiet icon", "aria-label": label, title: label, onclick: () => remove(ids) }, icon("trash"));
-    const thread = (msgs) => {
+    const thread = ([key, msgs]) => {
       const last = msgs.at(-1), unread = msgs.filter((m) => !m.read), name = last.user_name || last.user;
-      return h("li", { class: "thread" }, avatar(name), h("div", {},
-        h("div", { class: "thread-top" }, h("b", { class: "clip" }, name), h("span", { class: "muted small clip" }, last.place),
-          last.link && h("a", { class: "btn quiet push", href: last.link, target: "_blank", rel: "noreferrer noopener", title: t("web.openSlack") }, icon("out"), t("web.openSlack")),
-          h("button", { type: "button", class: "btn quiet" + (last.link ? "" : " push"), "data-focus": "mark-" + msgs[0].id, onclick: () => mark((unread.length ? unread : [last]).map((m) => m.id), unread.length > 0) }, unread.length > 0 && icon("check"), t(unread.length ? "web.markRead" : "web.markUnread")),
-          msgs.length > 1 && bin(msgs.map((m) => m.id), t("web.deleteThread"))),
+      return h("li", { class: "thread", tabIndex: -1, "data-key": key, "data-focus": "thread-" + key }, avatar(name), h("div", {},
+        h("div", { class: "thread-top" }, h("b", { class: "clip", title: name }, name), h("span", { class: "muted small clip", title: last.place }, last.place),
+          h("div", { class: "inline push" }, last.link && h("a", { class: "btn quiet", href: last.link, target: "_blank", rel: "noreferrer noopener", title: t("web.openSlack"), "aria-label": t("web.openSlack") }, icon("out"), h("span", {}, t("web.openSlack"))),
+          h("button", { type: "button", class: "btn quiet", "data-focus": "mark-" + msgs[0].id, onclick: () => mark((unread.length ? unread : [last]).map((m) => m.id), unread.length > 0) }, unread.length > 0 && icon("check"), t(unread.length ? "web.markRead" : "web.markUnread")),
+          msgs.length > 1 && bin(msgs.map((m) => m.id), t("web.deleteThread")))),
         h("div", { class: "lines" }, msgs.map((m) => h("div", { class: "line" + (m.read || ui.messages === "unread" ? "" : " new") }, h("div", { class: "pre" }, rich(m.plain)), h("time", { class: "num" }, slackTime(m.ts)), bin([m.id], t("web.delete")))))));
     };
     return [
@@ -622,7 +666,7 @@ const field = (label, help, control) => {
 const toggle = (name, checked, onchange) => h("input", { type: "checkbox", role: "switch", class: "switch", "data-focus": name, checked, onchange: (e) => onchange(e.target.checked) });
 const select = (name, value, options, onchange) => h("select", { "data-focus": name, onchange: (e) => onchange(e.target.value) },
   options.map(([v, label]) => h("option", { value: v, selected: String(v) === String(value) }, label)));
-const chip = (label, remove, person) => h("li", { class: "chip" }, person && avatar(label, "tiny"), h("span", { class: "clip" }, label),
+const chip = (label, remove, person) => h("li", { class: "chip" }, person && avatar(label, "tiny"), h("span", { class: "clip", title: label }, label),
   h("button", { type: "button", "aria-label": `${t("web.set.remove")} ${label}`, title: t("web.set.remove"), onclick: remove }, icon("close")));
 
 // withCurrent keeps a value set elsewhere (the CLI takes any) selectable next to the presets.
@@ -673,7 +717,10 @@ function picker(name, kind, placeholder, pick) {
 }
 
 // lead is a section's title, what it does, and its main switch.
-const lead = (title, help, control) => h("div", { class: "lead" }, h("div", {}, h("h1", {}, title), h("p", {}, help)), control);
+const lead = (title, help, control) => {
+  control?.setAttribute("aria-label", title);
+  return h("div", { class: "lead" }, h("div", {}, h("h1", {}, title), h("p", {}, help)), control);
+};
 const card = (...rows) => h("div", { class: "card" }, rows.flat().filter(Boolean));
 const group = (label, ...body) => h("div", { class: "group", role: "group", "aria-label": label }, h("h3", {}, label), ...body);
 
@@ -696,6 +743,7 @@ function renderSettings() {
   region(parts.prefsNav, [ui.section, lang], () => h("div", { class: "nav" }, Object.entries(SECTIONS).map(([id, sec]) =>
     h("button", { type: "button", "data-focus": "section-" + id, "aria-current": ui.section === id ? "page" : null, onclick: () => { ui.section = id; render(); } }, icon(id), h("span", {}, t(sec.title))))));
   if (parts.section !== ui.section) {
+    parts.prefsNav.querySelector("[aria-current]").scrollIntoView({ block: "nearest", inline: "center" });
     parts.section = ui.section;
     parts.main = h("div", { class: "prefs-in-main" });
     parts.permission = h("div", {});
@@ -732,9 +780,11 @@ const saveDomain = (patch) => {
 };
 
 async function putDomain({ name, use_port80 }) {
+  const { focus } = document.activeElement.dataset;
   try {
     // The page may have to move to another address, where what is being typed is lost.
     if (location.hostname === state.settings.domain.name && (dirty() || rulesText !== null)) throw new Error(t("web.unsaved"));
+    app.inert = location.hostname === state.settings.domain.name; // the page may leave: nothing typed now could be kept
     const out = await api("PUT", "domain", { name, use_port80 });
     if (domainText === name) domainText = null;
     // This page is no longer served where it is: go on at the new address.
@@ -746,9 +796,15 @@ async function putDomain({ name, use_port80 }) {
   } catch (err) {
     if (err instanceof SignedOut) return gate();
     toast(err.message);
+  } finally {
+    app.inert = false;
   }
   drawn.delete(parts?.main);
   await refresh();
+  // An inert page loses its focus.
+  if (!focus || document.activeElement !== document.body) return;
+  const el = app.querySelector(`[data-focus="${CSS.escape(focus)}"]`);
+  (el?.disabled ? app.querySelector("[data-focus=domain]") : el)?.focus();
 }
 
 async function openDomain(url) {
@@ -761,7 +817,7 @@ async function openDomain(url) {
 function drawDomain(d) {
   const input = h("input", { type: "text", "data-focus": "domain", value: domainText ?? d.name, placeholder: "slack.localhost", "aria-label": t("web.set.domain"), autocomplete: "off", autocapitalize: "off", spellcheck: false, maxLength: 253,
     oninput: () => { domainText = input.value; sync(); } });
-  const save = h("button", { type: "submit", class: "btn" }, t("web.save"));
+  const save = h("button", { type: "submit", class: "btn", "data-focus": "domain-save" }, t("web.save"));
   const sync = () => { save.disabled = input.value.trim() === d.name; };
   sync();
   const again = h("button", { type: "button", class: "btn", "data-focus": "domain-check", onclick: () => saveDomain({}) }, t("web.set.domainCheck"));
@@ -808,7 +864,7 @@ function drawAlerts(a) {
   const kind = (key, label) => h("label", { class: "check" }, h("input", { type: "checkbox", "data-focus": "kind-" + key, checked: a[key], onchange: ({ target: { checked } }) => saveAlerts(() => ({ [key]: checked })) }), h("span", {}, label));
   const dayName = (n) => new Date(2024, 0, n).toLocaleDateString(state.settings.language, { weekday: "short" }); // 1 January 2024 was a Monday
   const times = { from: a.from, to: a.to }; // as last saved: the fields can outlive a
-  const time = (key) => h("input", { type: "time", "data-focus": key, "aria-label": `${t("web.set.hours")} ${key}`, value: a[key], required: true,
+  const time = (key) => h("input", { type: "time", "data-focus": key, "aria-label": t("web.set.hours." + key), value: a[key], required: true,
     // Saved when the field is left: a time input reports a change after every digit.
     onblur: ({ target: { value } }) => {
       if (!value || value === times[key]) return;
@@ -946,12 +1002,12 @@ async function refresh() {
       const next = await api("GET", "state");
       const lang = state?.settings.language;
       state = next;
-      offline = false;
+      offline = "";
       if (lang && lang !== next.settings.language) await loadText();
     } catch (err) {
       if (err instanceof SignedOut) return gate();
       if (!state) throw err;
-      offline = true;
+      offline = err instanceof NoAnswer ? t("web.offline") : err.message;
     }
     render();
   })().finally(() => { refreshing = null; });
@@ -984,8 +1040,12 @@ async function start() {
 
 const poll = () => refresh().catch((err) => { console.error(err); toast(err.message); });
 
-// Another tab signed in: a page left on the sign-in hint can use its token.
-addEventListener("storage", (e) => { if (e.key === TOKEN_KEY && !state) location.reload(); });
+// Another tab signed in: this page can use its token.
+addEventListener("storage", (e) => {
+  if (e.key !== TOKEN_KEY || !e.newValue) return;
+  if (state) token = e.newValue;
+  else location.reload();
+});
 // A tab that comes back to the front catches up at once; the browser slows its timer while it is hidden.
 document.addEventListener("visibilitychange", () => { if (!document.hidden && state) poll(); });
 addEventListener("beforeunload", (e) => { if (dirty() || rulesText !== null) e.preventDefault(); });

@@ -645,3 +645,49 @@ func TestWebPageTextExists(t *testing.T) {
 		}
 	}
 }
+
+func TestWebRefusalsUseTheSavedLanguage(t *testing.T) {
+	w := newWebTest(t)
+	useLanguage(t, w.store, "zh-Hans")
+	d := w.draft("hello")
+	w.call("POST", "drafts/"+d.ID+"/skip", map[string]any{}, 200)
+	alerts := w.state().Settings.Alerts
+	alerts.Scheduled, alerts.Days = true, nil
+	for _, c := range []struct {
+		method, path, want string
+		body               any
+	}{
+		{"POST", "drafts/" + d.ID + "/skip", "已经发送、跳过或删除", map[string]any{}},
+		{"POST", "drafts/" + d.ID + "/task", "已经发送、跳过或删除", map[string]any{}},
+		{"PUT", "settings", "请至少选择一天", map[string]any{"alerts": alerts}},
+		{"POST", "wake", "不能包含空格", map[string]any{"word": "two words"}},
+	} {
+		if got := w.call(c.method, c.path, c.body, 409); !strings.Contains(got, c.want) {
+			t.Errorf("%s %s answered %s, want %q in it", c.method, c.path, got, c.want)
+		}
+	}
+	d = w.draft("on its way")
+	if _, err := w.store.claimForSend(d.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"hold", "task", "send", "skip", "release"} {
+		if got := w.call("POST", "drafts/"+d.ID+"/"+action, map[string]any{"base": d.Body}, 409); !strings.Contains(got, "正在发送") {
+			t.Errorf("%s of a draft being sent answered %s", action, got)
+		}
+	}
+	if got := w.call("PUT", "drafts/"+d.ID, map[string]any{"base": d.Body, "body": "new"}, 409); !strings.Contains(got, "正在发送") {
+		t.Errorf("saving a draft being sent answered %s", got)
+	}
+	// Any other failure keeps its own words, even while the draft is marked as being sent.
+	if _, err := w.store.db.Exec(`UPDATE drafts SET claimed_at = '2020-01-01T00:00:00Z' WHERE id = ?`, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.store.db.Exec(`CREATE TRIGGER broken BEFORE UPDATE ON drafts BEGIN SELECT RAISE(ABORT, 'disk trouble'); END`); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"skip", "release"} {
+		if got := w.call("POST", "drafts/"+d.ID+"/"+action, map[string]any{}, 409); !strings.Contains(got, "disk trouble") {
+			t.Errorf("a failed %s answered %s", action, got)
+		}
+	}
+}

@@ -5,7 +5,7 @@
 # Exit codes: 0 already open or opened; 1 no supported multiplexer/terminal available (manual command printed).
 set -u
 
-scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+scripts_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 preview_sh="$scripts_dir/preview.sh"
 # Data directory this run uses, resolved the way the console does (main.go).
 data_dir="${SLACK_AUTOPILOT_HOME:-${HOME:-}/.slack-autopilot}"

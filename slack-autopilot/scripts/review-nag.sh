@@ -23,7 +23,7 @@
 # SLACK_AUTOPILOT_NAG_POLL_S (loop interval, 5), SLACK_AUTOPILOT_NAG_NEW_WINDOW_S (NEW_DRAFT_WINDOW, 10),
 # SLACK_AUTOPILOT_NAG_EVERY_S (replaces the stored reminder interval).
 set -u
-scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+scripts_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 declare -A last_sent
 # knob_s prints the knob named $1 when it is a positive whole number, else the default $2 (logging a bad value).
 knob_s() {
